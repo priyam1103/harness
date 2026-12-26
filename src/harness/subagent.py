@@ -1,0 +1,24 @@
+from langchain.messages import HumanMessage
+from langchain.tools import tool
+
+from harness.agent import run_agent
+from harness.guardrail import SUBAGENT_MAX_TURNS
+
+SUBAGENT_PROMPT = (
+    "You are a Harness subagent. Do only the job you are given, using your tools. "
+    "Before every tool call, write one short sentence saying what you will do and why. "
+    "When finished, reply with a short report of what you did and found."
+)
+
+
+def make_task_tool(model, tools, approve):
+    @tool(response_format="content_and_artifact")
+    async def task(description: str, prompt: str):
+        """Hand a self-contained job to a subagent with its own fresh context.
+        Use for large jobs with separate parts. description: 3-5 word label.
+        prompt: complete instructions; the subagent sees nothing else."""
+        first = HumanMessage(prompt)
+        new = await run_agent(model, [first], tools, SUBAGENT_PROMPT, approve, SUBAGENT_MAX_TURNS, label=description)
+        return new[-1].text, [first, *new]
+
+    return task

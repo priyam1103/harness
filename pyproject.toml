@@ -12,6 +12,8 @@ dependencies = [
     "langchain[mcp]",
     "langgraph",
     "langchain-ollama",
+    "python-dotenv",
+    "playwright",
 ]
 
 [project.optional-dependencies]

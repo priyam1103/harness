@@ -1,19 +1,29 @@
+import sys
+import termios
+
 # Most model calls the agent loop may make for one prompt.
-MAX_TURNS = 3
+MAX_TURNS = 15
+
+# Most model calls one subagent may make for its job.
+SUBAGENT_MAX_TURNS = 8
 
 # Tools that need the user's approval before they run (True = ask, False = auto-approve).
 INTERRUPT_ON = {
+    "web_search": False,
     "read_file": True,
     "write_file": True,
     "create_file": True,
     "delete_file": True,
     "list_files": True,
+    "task": False,  # starting a subagent; its own tool calls still ask
 }
 
 
 def ask_permission(call) -> bool:
     if not INTERRUPT_ON.get(call["name"], True):
         return True
+    if sys.stdin.isatty():
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)  # drop keys typed while the model was thinking
     try:
         answer = input("  Allow? [y/N] ").strip().lower()
     except EOFError:

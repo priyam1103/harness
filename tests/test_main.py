@@ -65,3 +65,33 @@ def test_max_turns_stops_loop(tmp_path):
     result = invoke(graph, {"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t"}})
 
     assert result["messages"][-1].content == "Stopped: reached the 3-turn limit."
+
+
+def test_subagent_reports_back(tmp_path):
+    task = {"name": "task", "args": {"description": "sub job", "prompt": "do it"}, "id": "t1"}
+    model = FakeModel(responses=[AIMessage("", tool_calls=[task]), AIMessage("sub done"), AIMessage("all done")])
+    graph = build_graph(model)
+
+    result = invoke(graph, {"messages": [HumanMessage("big job")]}, {"configurable": {"thread_id": "t"}})
+
+    assert [m.content for m in result["messages"]] == ["big job", "", "sub done", "all done"]
+    tool_msg = result["messages"][2]
+    assert [m.content for m in tool_msg.artifact] == ["do it", "sub done"]
+
+
+def test_subagent_turn_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr("harness.subagent.SUBAGENT_MAX_TURNS", 2)
+    task = {"name": "task", "args": {"description": "loop", "prompt": "go"}, "id": "t1"}
+    ls = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "l1"}
+    model = FakeModel(responses=[
+        AIMessage("", tool_calls=[task]),
+        AIMessage("", tool_calls=[ls]),
+        AIMessage("", tool_calls=[ls]),
+        AIMessage("done"),
+    ])
+    graph = build_graph(model)
+
+    result = invoke(graph, {"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t"}})
+
+    assert result["messages"][2].content == "Stopped: reached the 2-turn limit."
+    assert result["messages"][-1].content == "done"
