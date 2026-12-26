@@ -2,6 +2,8 @@ import asyncio
 
 from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
+from harness.loopguard import ESCALATE_AT, LoopGuard
+
 # One permission prompt at a time, so parallel workers don't talk over each other.
 PROMPT_LOCK = asyncio.Lock()
 
@@ -26,59 +28,100 @@ def usage_line(msg) -> str:
     return "[request: " + " · ".join(parts) + "]"
 
 
-async def run_agent(model, messages, tools, system_prompt, approve, max_turns, label=""):
-    """The agent loop. Returns only the new messages it added."""
+async def run_agent(model, messages, tools, system_prompt, approve, max_turns, label="", on_loop=None):
+    """The agent loop. Returns only the new messages it added.
+    on_loop(call) -> "continue" | "change" | "stop" decides what happens when a loop is detected;
+    without it (workers, subagents) the agent is stopped and asked for a final report."""
     model = model.bind_tools(tools)
     by_name = {t.name: t for t in tools}
     pad = f"  ↳ [{label}] " if label else ""
     messages = list(messages)
     start = len(messages)
+    guard = LoopGuard()
     turns = 0
+
+    async def final_report(tag, nudge_text, fallback):
+        # One last call, so the work done so far isn't lost: ask for a report instead of more tools.
+        final = await model.ainvoke([SystemMessage(system_prompt), *messages, HumanMessage(nudge_text)])
+        print(f"{pad}{usage_line(final)}", flush=True)
+        text = final.text.strip()
+        messages.append(AIMessage(
+            f"[{tag}] {text}" if text else fallback,
+            usage_metadata=final.usage_metadata,
+            response_metadata=final.response_metadata,
+        ))
 
     while True:
         turns += 1
         if turns > max_turns:
-            # One last call, so the work done so far isn't lost: ask for a report instead of more tools.
-            nudge = HumanMessage(
+            await final_report(
+                "turn limit reached",
                 f"You reached the {max_turns}-turn limit. Don't call any more tools. "
-                "Reply now with a final report of what you did and found so far."
+                "Reply now with a final report of what you did and found so far.",
+                f"Stopped: reached the {max_turns}-turn limit.",
             )
-            final = await model.ainvoke([SystemMessage(system_prompt), *messages, nudge])
-            print(f"{pad}{usage_line(final)}", flush=True)
-            text = final.text.strip()
-            messages.append(AIMessage(
-                f"[turn limit reached] {text}" if text else f"Stopped: reached the {max_turns}-turn limit.",
-                usage_metadata=final.usage_metadata,
-                response_metadata=final.response_metadata,
-            ))
             break
 
         response = await model.ainvoke([SystemMessage(system_prompt), *messages])
         messages.append(response)
         print(f"{pad}{usage_line(response)}", flush=True)
 
-        if response.tool_calls:
-            if response.text:
-                print(f"\n{pad}ai> {response.text}", flush=True)
-            for call in response.tool_calls:
-                args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
-                async with PROMPT_LOCK:
-                    print(f"\n{pad}● {call['name']}({args})", flush=True)
-                    # in a thread, so other workers keep running while you answer
-                    allowed = await asyncio.to_thread(approve, call)
-                if not allowed:
-                    msg = ToolMessage("User denied permission for this action.", tool_call_id=call["id"])
-                else:
-                    try:
-                        msg = await by_name[call["name"]].ainvoke({**call, "type": "tool_call"})
-                    except Exception as e:
-                        msg = ToolMessage(f"Error: {e}", tool_call_id=call["id"])
-                lines = msg.text.splitlines() or [""]
-                more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
-                print(f"{pad}  ⎿ {lines[0][:100]}{more}", flush=True)
-                messages.append(msg)
-            continue
+        if not response.tool_calls:
+            break
 
-        break
+        if response.text:
+            print(f"\n{pad}ai> {response.text}", flush=True)
+        stopped = False
+        for call in response.tool_calls:
+            if stopped:  # every tool call needs an answer, even after a stop
+                messages.append(ToolMessage("Not run: stopped because of a loop.", tool_call_id=call["id"]))
+                continue
+            args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
+
+            if guard.should_escalate(call):
+                async with PROMPT_LOCK:
+                    print(f"\n{pad}⚠ loop: {call['name']}({args}) repeated {ESCALATE_AT}× with the same result", flush=True)
+                    choice = await asyncio.to_thread(on_loop, call) if on_loop else "stop"
+                guard.reset(call)
+                if choice == "stop":
+                    messages.append(ToolMessage("Not run: stopped because of a loop.", tool_call_id=call["id"]))
+                    stopped = True
+                    continue
+                if choice == "change":
+                    messages.append(ToolMessage(
+                        "Not run. The user says you are stuck repeating this call: try a different approach.",
+                        tool_call_id=call["id"],
+                    ))
+                    continue
+                # "continue": run it as normal
+
+            async with PROMPT_LOCK:
+                print(f"\n{pad}● {call['name']}({args})", flush=True)
+                # in a thread, so other workers keep running while you answer
+                allowed = await asyncio.to_thread(approve, call)
+            if not allowed:
+                msg = ToolMessage("User denied permission for this action.", tool_call_id=call["id"])
+            else:
+                try:
+                    msg = await by_name[call["name"]].ainvoke({**call, "type": "tool_call"})
+                except Exception as e:
+                    msg = ToolMessage(f"Error: {e}", tool_call_id=call["id"])
+                note = guard.record(call, msg.text)
+                if note:
+                    print(f"{pad}  ⚠ repeat: {call['name']}({args}) returned the same result again", flush=True)
+                    msg.content = msg.content + note if isinstance(msg.content, str) else [*msg.content, {"type": "text", "text": note}]
+            lines = msg.text.splitlines() or [""]
+            more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
+            print(f"{pad}  ⎿ {lines[0][:100]}{more}", flush=True)
+            messages.append(msg)
+
+        if stopped:
+            await final_report(
+                "loop detected",
+                "You were stopped for repeating the same tool call with the same result. Don't call any more "
+                "tools. Reply now with a final report of what you did and found so far.",
+                "Stopped: loop detected.",
+            )
+            break
 
     return messages[start:]

@@ -16,14 +16,14 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_TURNS, extra_tools=(), mode="single"):
+def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_TURNS, extra_tools=(), mode="single", on_loop=None):
     tools = [*TOOLS, *extra_tools]
     if mode == "orchestrate":
         return Orchestrator(model, tools, approve).build_graph()
     main_tools = [*tools, make_task_tool(model, tools, approve), ask_user]
 
     async def agent(state: MessagesState):
-        new = await run_agent(model, state["messages"], main_tools, SYSTEM_PROMPT, approve, max_turns)
+        new = await run_agent(model, state["messages"], main_tools, SYSTEM_PROMPT, approve, max_turns, on_loop=on_loop)
         return {"messages": new}
 
     builder = StateGraph(MessagesState)

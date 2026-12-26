@@ -10,7 +10,7 @@ from langchain.messages import AIMessage, HumanMessage
 
 from harness.agent import usage_line
 from harness.graph import build_graph
-from harness.guardrail import ask_permission
+from harness.guardrail import ask_loop, ask_permission
 from harness.mcp import load_mcp_tools
 from harness.models import load_model
 from harness.skills import make_skill_tool
@@ -55,7 +55,7 @@ async def run() -> None:
     skill_tool = make_skill_tool()
     extra_tools = [*mcp_tools, *([skill_tool] if skill_tool else [])]
     mode = os.environ.get("HARNESS_MODE", "single")  # single | orchestrate
-    graph = build_graph(model, approve=ask_permission, extra_tools=extra_tools, mode=mode)
+    graph = build_graph(model, approve=ask_permission, extra_tools=extra_tools, mode=mode, on_loop=ask_loop)
     config = {"configurable": {"thread_id": "terminal"}}
 
     log_path = Path("logs") / f"session-{datetime.now():%Y%m%d-%H%M%S}.log"

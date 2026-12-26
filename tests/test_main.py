@@ -3,7 +3,9 @@ import asyncio
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 
+from harness.agent import run_agent
 from harness.graph import build_graph
+from harness.tools import TOOLS
 
 
 def invoke(graph, *args):
@@ -239,3 +241,38 @@ def test_turn_limit_keeps_work_as_final_report(tmp_path):
     result = invoke(graph, {"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t"}})
 
     assert result["messages"][-1].content == "[turn limit reached] summary so far"
+
+
+def test_loopguard_notes_escalates_and_resets():
+    from harness.loopguard import LoopGuard
+    g, call = LoopGuard(), {"name": "web_search", "args": {"query": "x"}}
+    assert g.record(call, "same") is None                     # 1st: no note
+    assert "2nd time" in g.record(call, "same")               # 2nd repeat
+    assert "you will be stopped" in g.record(call, "same")    # 3rd: final warning
+    assert g.should_escalate(call)                            # 4th would escalate
+    assert g.record(call, "new result") is None               # a new result resets the count
+    assert not g.should_escalate(call)
+
+
+def test_worker_loop_is_stopped_with_a_report(tmp_path):
+    call = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "1"}
+    model = FakeModel(responses=[AIMessage("", tool_calls=[call])] * 4 + [AIMessage("what I found")])
+    new = asyncio.run(run_agent(model, [HumanMessage("go")], TOOLS, "", lambda c: True, 10))
+
+    tool_msgs = [m for m in new if m.type == "tool"]
+    assert "Note from Harness" not in tool_msgs[0].text
+    assert "2nd time" in tool_msgs[1].text and "3rd time" in tool_msgs[2].text
+    assert tool_msgs[3].text == "Not run: stopped because of a loop."
+    assert new[-1].content == "[loop detected] what I found"
+
+
+def test_main_agent_loop_asks_user_and_changes_approach(tmp_path):
+    call = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "1"}
+    model = FakeModel(responses=[AIMessage("", tool_calls=[call])] * 4 + [AIMessage("ok, done differently")])
+    asked = []
+    new = asyncio.run(run_agent(model, [HumanMessage("go")], TOOLS, "", lambda c: True, 10,
+                                on_loop=lambda c: asked.append(c["name"]) or "change"))
+
+    assert asked == ["list_files"]
+    assert "try a different approach" in [m for m in new if m.type == "tool"][3].text
+    assert new[-1].content == "ok, done differently"

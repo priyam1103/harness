@@ -13,11 +13,11 @@ MAX_WORKERS = 4
 # Tools that need the user's approval before they run (True = ask, False = auto-approve).
 INTERRUPT_ON = {
     "web_search": False,
-    "read_file": True,
+    "read_file": False,
     "write_file": True,
     "create_file": True,
     "delete_file": True,
-    "list_files": True,
+    "list_files": False,
     "task": False,  # starting a subagent; its own tool calls still ask
     "ask_user": False,  # asking you a question
     "load_skill": False,  # reading a skill's instructions
@@ -39,3 +39,16 @@ def ask_permission(call) -> bool:
     except EOFError:
         return False
     return answer in ("y", "yes")
+
+
+def ask_loop(call) -> str:
+    """The main agent is stuck repeating a call: let the user decide."""
+    args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
+    print(f"\n? I keep calling {call['name']}({args}) and getting the same result. What should I do?")
+    print("  1. Continue anyway\n  2. Try a different approach\n  3. Stop and give me what you have")
+    flush_input()
+    try:
+        answer = input("  > ").strip()
+    except EOFError:
+        return "stop"
+    return {"1": "continue", "2": "change", "3": "stop"}.get(answer, "stop")
