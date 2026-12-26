@@ -276,3 +276,32 @@ def test_main_agent_loop_asks_user_and_changes_approach(tmp_path):
     assert asked == ["list_files"]
     assert "try a different approach" in [m for m in new if m.type == "tool"][3].text
     assert new[-1].content == "ok, done differently"
+
+
+def test_invalid_json_tool_call_gets_an_error_and_a_retry():
+    from langchain_core.messages.tool import invalid_tool_call
+    bad = AIMessage("", invalid_tool_calls=[invalid_tool_call(name="read_file", args='{"path": "a.txt"', id=None, error="bad")])
+    new = asyncio.run(run_agent(FakeModel(responses=[bad, AIMessage("fixed")]), [HumanMessage("go")], TOOLS, "", lambda c: True, 5))
+
+    tool = new[1]
+    assert tool.type == "tool" and tool.status == "error"
+    assert "aren't valid JSON" in tool.text
+    assert tool.tool_call_id == new[0].tool_calls[0]["id"]           # stored as a normal call, so the pair matches
+    assert new[-1].content == "fixed"                                # the turn didn't silently end
+
+
+def test_unknown_tool_lists_available_tools():
+    call = {"name": "delete_everything", "args": {}, "id": "1"}
+    new = asyncio.run(run_agent(FakeModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("ok")]),
+                                [HumanMessage("go")], TOOLS, "", lambda c: True, 5))
+
+    assert new[1].status == "error"
+    assert "no tool named 'delete_everything'" in new[1].text and "read_file" in new[1].text
+
+
+def test_wrong_arguments_are_marked_as_error():
+    call = {"name": "read_file", "args": {"file": "a.txt"}, "id": "1"}
+    new = asyncio.run(run_agent(FakeModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("ok")]),
+                                [HumanMessage("go")], TOOLS, "", lambda c: True, 5))
+
+    assert new[1].status == "error" and "Field required" in new[1].text

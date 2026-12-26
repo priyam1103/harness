@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 
 from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
@@ -66,16 +67,29 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
         messages.append(response)
         print(f"{pad}{usage_line(response)}", flush=True)
 
-        if not response.tool_calls:
+        # Calls whose arguments weren't valid JSON land in invalid_tool_calls, not tool_calls.
+        # Store them as normal tool calls (raw text kept) so every provider sees each answer's matching call.
+        invalid_ids = set()
+        if response.invalid_tool_calls:
+            for bad in response.invalid_tool_calls:
+                call_id = bad.get("id") or f"invalid-{uuid.uuid4().hex[:8]}"
+                invalid_ids.add(call_id)
+                response.tool_calls.append(
+                    {"name": bad.get("name") or "unknown", "args": {"invalid_json": bad.get("args") or ""}, "id": call_id, "type": "tool_call"}
+                )
+            response.invalid_tool_calls = []
+        calls = response.tool_calls
+        if not calls:
             break
 
         if response.text:
             print(f"\n{pad}ai> {response.text}", flush=True)
         stopped = False
-        for call in response.tool_calls:
+        for call in calls:
             if stopped:  # every tool call needs an answer, even after a stop
                 messages.append(ToolMessage("Not run: stopped because of a loop.", tool_call_id=call["id"]))
                 continue
+            invalid = call["id"] in invalid_ids
             args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
 
             if guard.should_escalate(call):
@@ -95,21 +109,34 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                     continue
                 # "continue": run it as normal
 
-            async with PROMPT_LOCK:
+            if invalid or call["name"] not in by_name:  # nothing to run: explain, so the model can fix it
                 print(f"\n{pad}● {call['name']}({args})", flush=True)
-                # in a thread, so other workers keep running while you answer
-                allowed = await asyncio.to_thread(approve, call)
-            if not allowed:
-                msg = ToolMessage("User denied permission for this action.", tool_call_id=call["id"])
-            else:
-                try:
-                    msg = await by_name[call["name"]].ainvoke({**call, "type": "tool_call"})
-                except Exception as e:
-                    msg = ToolMessage(f"Error: {e}", tool_call_id=call["id"])
+                print(f"{pad}  ⚠ invalid tool call", flush=True)
+                if invalid:
+                    error = (f"Your call to {call['name']} had arguments that aren't valid JSON: {call['args']['invalid_json']}. "
+                             "Send the call again with valid JSON arguments.")
+                else:
+                    error = (f"There's no tool named {call['name']!r}. "
+                             f"Available tools: {', '.join(by_name)}.")
+                msg = ToolMessage(error, tool_call_id=call["id"], status="error")
                 note = guard.record(call, msg.text)
-                if note:
-                    print(f"{pad}  ⚠ repeat: {call['name']}({args}) returned the same result again", flush=True)
-                    msg.content = msg.content + note if isinstance(msg.content, str) else [*msg.content, {"type": "text", "text": note}]
+            else:
+                async with PROMPT_LOCK:
+                    print(f"\n{pad}● {call['name']}({args})", flush=True)
+                    # in a thread, so other workers keep running while you answer
+                    allowed = await asyncio.to_thread(approve, call)
+                if not allowed:
+                    msg = ToolMessage("User denied permission for this action.", tool_call_id=call["id"])
+                    note = None
+                else:
+                    try:
+                        msg = await by_name[call["name"]].ainvoke({**call, "type": "tool_call"})
+                    except Exception as e:  # e.g. wrong argument names or types
+                        msg = ToolMessage(f"Error: {e}", tool_call_id=call["id"], status="error")
+                    note = guard.record(call, msg.text)
+            if note:
+                print(f"{pad}  ⚠ repeat: {call['name']}({args}) returned the same result again", flush=True)
+                msg.content = msg.content + note if isinstance(msg.content, str) else [*msg.content, {"type": "text", "text": note}]
             lines = msg.text.splitlines() or [""]
             more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
             print(f"{pad}  ⎿ {lines[0][:100]}{more}", flush=True)
