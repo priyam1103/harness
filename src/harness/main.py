@@ -27,6 +27,17 @@ def tokens_used(messages) -> int:
     return total
 
 
+def session_cost(messages) -> float:
+    """All money spent on model calls, in USD, including subagents (OpenRouter reports it)."""
+    total = 0.0
+    for m in messages:
+        if isinstance(m, AIMessage):
+            total += m.response_metadata.get("cost", 0.0)
+        if isinstance(getattr(m, "artifact", None), list):
+            total += session_cost(m.artifact)
+    return total
+
+
 def context_used(messages) -> int:
     """Size of the main agent's last call: its whole context so far."""
     for m in reversed(messages):
@@ -50,6 +61,7 @@ async def run() -> None:
     log = log_path.open("a")
     log.write(f"Harness session {datetime.now():%Y-%m-%d %H:%M:%S} model={model_name}\n")
     logged = 0
+    spent = 0.0
 
     print(f"Harness ({model_name}). Type /exit to quit.")
     if mcp_tools:
@@ -74,7 +86,10 @@ async def run() -> None:
             continue
         print(f"\nai> {result['messages'][-1].content}")
         used = context_used(result["messages"])
+        total = session_cost(result["messages"])
         print(f"\n[context {used:,} / {context_window:,} tokens ({used / context_window:.0%}) · session {tokens_used(result['messages']):,} tokens]")
+        print(f"[cost this send ${total - spent:.6f} · session ${total:.6f}]")
+        spent = total
 
         for m in result["messages"][logged:]:
             log.write(m.pretty_repr() + "\n")

@@ -165,3 +165,15 @@ def test_fallback_model_used_when_primary_call_fails():
 
     m = FallbackModel(Broken(responses=[AIMessage("x")]), FakeModel(responses=[AIMessage("local")]))
     assert asyncio.run(m.bind_tools([]).ainvoke([HumanMessage("hi")])).content == "local"
+
+
+def test_session_cost_includes_subagents():
+    from langchain_core.messages import ToolMessage
+    from harness.main import session_cost
+    sub = AIMessage("sub", response_metadata={"cost": 0.002})
+    msgs = [
+        AIMessage("a", response_metadata={"cost": 0.001}),
+        ToolMessage("r", tool_call_id="1", artifact=[HumanMessage("p"), sub]),
+        AIMessage("local"),                                   # Ollama: no cost
+    ]
+    assert abs(session_cost(msgs) - 0.003) < 1e-9

@@ -17,6 +17,7 @@ def usage_line(msg) -> str:
     ]
     if meta.get("prompt_eval_duration"):  # Ollama: drops sharply when its prompt cache is reused
         parts.append(f"prompt eval {meta['prompt_eval_duration'] / 1e6:,.0f} ms")
+    parts.append(f"cost ${meta['cost']:.6f}" if "cost" in meta else "cost $0 (local)")
     return "[request: " + " · ".join(parts) + "]"
 
 
