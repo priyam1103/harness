@@ -5,9 +5,8 @@ import uuid
 from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from harness.loopguard import ESCALATE_AT, LoopGuard
-
-# Tools that wait on you or on other agents: the watchdog must not count that time as stuck.
-WAITING_TOOLS = {"ask_user", "delegate", "revise", "task"}
+from harness.registry import REGISTRY
+from harness.toolcall import call_tool
 
 # One permission prompt at a time, so parallel workers don't talk over each other.
 PROMPT_LOCK = asyncio.Lock()
@@ -164,14 +163,16 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                     note = None
                 else:
                     # waiting for your answer, or for its own workers or subagents, isn't being stuck
-                    asking_you = call["name"] in WAITING_TOOLS and status
+                    asking_you = REGISTRY.spec(call["name"]).waits and status
                     if asking_you:
                         status.waiting = True
-                    try:
-                        msg = await by_name[call["name"]].ainvoke({**call, "type": "tool_call"})
-                    except Exception as e:  # e.g. wrong argument names or types
-                        msg = ToolMessage(f"Error: {e}", tool_call_id=call["id"], status="error")
+                    if status:  # the watchdog shows which tool is running, and for how long
+                        status.tool, status.tool_started = call["name"], time.monotonic()
+                    try:  # rate limits, timeout, safe retries; always returns a ToolMessage
+                        msg = await call_tool(by_name[call["name"]], call, deadline, pad)
                     finally:
+                        if status:
+                            status.tool = None
                         if asking_you:
                             status.waiting, status.last_progress = False, time.monotonic()
                     note = guard.record(call, msg.text)

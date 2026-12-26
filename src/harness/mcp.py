@@ -5,6 +5,8 @@ from pathlib import Path
 warnings.filterwarnings("ignore", message=".*langchain.mcp.*beta")
 from langchain.mcp import MCPAdapter  # noqa: E402
 
+from harness.registry import REGISTRY  # noqa: E402
+
 
 async def load_mcp_tools(path: str = "mcp.json"):
     """Load tools from the MCP servers listed in mcp.json ({"mcpServers": {...}}).
@@ -24,5 +26,7 @@ async def load_mcp_tools(path: str = "mcp.json"):
         if len(servers) > 1:  # keep names unique across servers, as a multi-server config would
             for t in server_tools:
                 t.name = f"{name}_{t.name}"
+        for t in server_tools:  # rules from the server's hints, safe defaults for the rest
+            REGISTRY.register_mcp(t)
         tools.extend(server_tools)
     return tools

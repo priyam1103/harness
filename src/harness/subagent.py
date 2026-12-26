@@ -3,6 +3,7 @@ from langchain.tools import tool
 
 from harness.supervisor import DEFAULT_TIME_LIMIT, run_supervised
 from harness.guardrail import SUBAGENT_MAX_TURNS
+from harness.registry import REGISTRY
 
 SUBAGENT_PROMPT = (
     "You are a Harness subagent. Do only the job you are given, using your tools. "
@@ -27,3 +28,7 @@ def make_task_tool(model, tools, approve):
         return transcript[-1].text, transcript
 
     return task
+
+
+# Built per request (it needs the model), so only its rules are registered here.
+REGISTRY.register("task", needs_approval=False, timeout=None, waits=True, roles=frozenset({"main"}))

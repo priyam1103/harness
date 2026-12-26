@@ -3,6 +3,8 @@ from pathlib import Path
 import yaml
 from langchain.tools import tool
 
+from harness.registry import REGISTRY
+
 
 def read_skill(path: Path) -> tuple[dict, str]:
     """Split a SKILL.md into its YAML frontmatter and its body."""
@@ -32,4 +34,5 @@ def make_skill_tool(skills_dir: str = "skills"):
         path = skills[name][1]
         return f"{read_skill(path)[1]}\n\n(Skill folder: {path.parent})"
 
+    REGISTRY.register(load_skill, replace_existing=True, source="skill", read_only=True, needs_approval=False, timeout=10)
     return load_skill

@@ -6,6 +6,7 @@ from langchain.tools import tool
 from playwright.async_api import async_playwright
 
 from harness.guardrail import flush_input
+from harness.registry import REGISTRY
 
 
 @tool
@@ -98,5 +99,14 @@ def ask_user(question: str, options: list[str] | dict[str, str] | None = None) -
         return options[int(answer) - 1]
     return answer or "The user did not answer."
 
+
+# Every built-in tool and its rules. Everything that runs a tool reads these (see registry.py).
+REGISTRY.register(read_file, read_only=True, needs_approval=False, timeout=10)
+REGISTRY.register(list_files, read_only=True, needs_approval=False, timeout=10)
+REGISTRY.register(write_file, timeout=10)
+REGISTRY.register(create_file, timeout=10)
+REGISTRY.register(delete_file, timeout=10)
+REGISTRY.register(web_search, read_only=True, needs_approval=False, timeout=30, rate_group="bing")
+REGISTRY.register(ask_user, needs_approval=False, timeout=None, waits=True, roles=frozenset({"main", "lead"}))
 
 TOOLS = [read_file, write_file, create_file, delete_file, list_files, web_search]

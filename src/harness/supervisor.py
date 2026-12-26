@@ -13,6 +13,7 @@ from langchain.messages import AIMessage, ToolMessage
 from langchain_core.messages import messages_from_dict, messages_to_dict
 
 from harness.agent import run_agent
+from harness.registry import REGISTRY
 
 CHECKPOINT_ROOT = Path(".harness/checkpoints")
 SESSION = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -22,7 +23,6 @@ MIN_TIME_LIMIT, MAX_TIME_LIMIT = 30, 600
 HARD_LIMIT_GRACE = 60    # seconds past the time limit before a stuck step is cancelled
 WATCH_EVERY = 30         # seconds between watchdog checks
 STALL_AFTER = 90         # seconds without a new step (and not waiting on you) counts as stuck
-READ_ONLY = {"read_file", "list_files", "web_search", "load_skill"}
 
 
 def clamp_time_limit(seconds) -> int:
@@ -61,7 +61,7 @@ def answer_interrupted_calls(messages):
     last = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
     for call in (last.tool_calls if last else []):
         if call["id"] not in answered:
-            if call["name"] in READ_ONLY:
+            if REGISTRY.spec(call["name"]).read_only:
                 text = "This call was interrupted before it finished. Call it again if you still need it."
             else:
                 text = "This call was interrupted: it may or may not have happened. Check before retrying it."
@@ -81,6 +81,8 @@ class Status:
     waiting: bool = False   # waiting for your answer: never counts as stuck
     stalled: bool = False   # set by the watchdog when it cancels the agent
     task: asyncio.Task | None = None
+    tool: str | None = None  # the tool running right now, if any
+    tool_started: float = 0.0
 
 
 ACTIVE: dict[int, Status] = {}  # every supervised agent currently running
@@ -148,8 +150,10 @@ def status_line(now: float | None = None) -> str:
     for s in ACTIVE.values():
         limit = f"/{s.time_limit}s" if s.time_limit else ""
         part = f"{s.label}: step {s.step}/{s.max_turns} · {now - s.started:.0f}s{limit}"
+        if s.tool:
+            part += f" · running {s.tool} {now - s.tool_started:.0f}s"
         if s.waiting:
-            part += " (waiting for you)"
+            part += " (waiting)"
         elif now - s.last_progress > WATCH_EVERY:
             part += f" (no progress for {now - s.last_progress:.0f}s)"
         parts.append(part)

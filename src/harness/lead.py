@@ -7,6 +7,7 @@ from langchain.tools import tool
 from pydantic import BaseModel, Field
 
 from harness.guardrail import MAX_REVIEW_ROUNDS, MAX_WORKERS, SUBAGENT_MAX_TURNS
+from harness.registry import REGISTRY
 from harness.subagent import SUBAGENT_PROMPT
 from harness.supervisor import DEFAULT_TIME_LIMIT, clamp_time_limit, run_supervised
 
@@ -83,4 +84,9 @@ def make_lead_tools(model, worker_tools, approve):
         report, log = await run_worker(worker_id, title, [*transcript, HumanMessage(feedback)], time_limit_s)
         return report, log
 
-    return [delegate, revise]
+    return {"delegate": delegate, "revise": revise}
+
+
+# Built per request (they share that request's workers and rounds), so only their rules are registered here.
+for _name in ("delegate", "revise"):
+    REGISTRY.register(_name, needs_approval=False, timeout=None, waits=True, roles=frozenset({"lead"}))

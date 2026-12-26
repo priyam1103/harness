@@ -1,6 +1,8 @@
 import sys
 import termios
 
+from harness.registry import REGISTRY
+
 # Most model calls the agent loop may make for one prompt.
 MAX_TURNS = 15
 
@@ -13,20 +15,14 @@ MAX_WORKERS = 4
 # Most rounds of delegate/revise the lead may use for one request.
 MAX_REVIEW_ROUNDS = 3
 
-# Tools that need the user's approval before they run (True = ask, False = auto-approve).
-INTERRUPT_ON = {
-    "web_search": False,
-    "read_file": False,
-    "write_file": True,
-    "create_file": True,
-    "delete_file": True,
-    "list_files": False,
-    "task": False,  # starting a subagent; its own tool calls still ask
-    "delegate": False,  # handing jobs to workers; their own tool calls still ask
-    "revise": False,  # sending a worker back with feedback
-    "ask_user": False,  # asking you a question
-    "load_skill": False,  # reading a skill's instructions
-}
+# Per-tool rules (approval, timeout, safe to retry, rate group, roles) live in registry.py.
+# Retries for tools that are safe to repeat (read-only), on temporary errors and timeouts.
+TOOL_MAX_ATTEMPTS = 3
+
+# Rate limits are per service ("group"): web_search -> "bing", MCP tools -> their server's name.
+GROUP_CONCURRENCY = {"bing": 2}  # most simultaneous calls per group
+DEFAULT_GROUP_CONCURRENCY = 4
+MAX_RATE_WAIT = 120  # longest an agent without a time limit waits out a rate-limit pause
 
 
 def flush_input() -> None:
@@ -36,7 +32,7 @@ def flush_input() -> None:
 
 
 def ask_permission(call) -> bool:
-    if not INTERRUPT_ON.get(call["name"], True):
+    if not REGISTRY.spec(call["name"]).needs_approval:
         return True
     flush_input()
     try:
