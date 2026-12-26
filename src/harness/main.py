@@ -1,6 +1,7 @@
 import asyncio
 import os
 import textwrap
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -53,17 +54,18 @@ async def run() -> None:
     mcp_tools = await load_mcp_tools()
     skill_tool = make_skill_tool()
     extra_tools = [*mcp_tools, *([skill_tool] if skill_tool else [])]
-    graph = build_graph(model, approve=ask_permission, extra_tools=extra_tools)
+    mode = os.environ.get("HARNESS_MODE", "single")  # single | orchestrate
+    graph = build_graph(model, approve=ask_permission, extra_tools=extra_tools, mode=mode)
     config = {"configurable": {"thread_id": "terminal"}}
 
     log_path = Path("logs") / f"session-{datetime.now():%Y%m%d-%H%M%S}.log"
     log_path.parent.mkdir(exist_ok=True)
     log = log_path.open("a")
-    log.write(f"Harness session {datetime.now():%Y-%m-%d %H:%M:%S} model={model_name}\n")
+    log.write(f"Harness session {datetime.now():%Y-%m-%d %H:%M:%S} model={model_name} mode={mode}\n")
     logged = 0
     spent = 0.0
 
-    print(f"Harness ({model_name}). Type /exit to quit.")
+    print(f"Harness ({model_name}, {mode} mode). Type /exit to quit.")
     if mcp_tools:
         print(f"MCP tools: {', '.join(t.name for t in mcp_tools)}")
     if skill_tool:
@@ -80,6 +82,7 @@ async def run() -> None:
             break
 
         try:
+            started = time.perf_counter()
             result = await graph.ainvoke({"messages": [HumanMessage(prompt)]}, config)
         except Exception as e:  # e.g. bad API key, rate limit, model offline
             print(f"\nerror> {type(e).__name__}: {e}")
@@ -88,7 +91,7 @@ async def run() -> None:
         used = context_used(result["messages"])
         total = session_cost(result["messages"])
         print(f"\n[context {used:,} / {context_window:,} tokens ({used / context_window:.0%}) · session {tokens_used(result['messages']):,} tokens]")
-        print(f"[cost this send ${total - spent:.6f} · session ${total:.6f}]")
+        print(f"[time {time.perf_counter() - started:.1f}s · cost this send ${total - spent:.6f} · session ${total:.6f}]")
         spent = total
 
         for m in result["messages"][logged:]:

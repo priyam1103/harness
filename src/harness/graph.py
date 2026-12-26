@@ -4,6 +4,7 @@ from langgraph.graph import START, END, MessagesState, StateGraph
 
 from harness.agent import run_agent
 from harness.guardrail import MAX_TURNS
+from harness.orchestrator import Orchestrator
 from harness.subagent import make_task_tool
 from harness.tools import TOOLS, ask_user
 
@@ -15,8 +16,10 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_TURNS, extra_tools=()):
+def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_TURNS, extra_tools=(), mode="single"):
     tools = [*TOOLS, *extra_tools]
+    if mode == "orchestrate":
+        return Orchestrator(model, tools, approve).build_graph()
     main_tools = [*tools, make_task_tool(model, tools, approve), ask_user]
 
     async def agent(state: MessagesState):

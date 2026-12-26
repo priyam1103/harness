@@ -7,6 +7,8 @@ from harness.guardrail import SUBAGENT_MAX_TURNS
 SUBAGENT_PROMPT = (
     "You are a Harness subagent. Do only the job you are given, using your tools. "
     "Before every tool call, write one short sentence saying what you will do and why. "
+    "Be efficient: when you need several searches or file reads, request them together in one reply, "
+    "and use at most 2 rounds of tool calls. "
     "When finished, reply with a short report of what you did and found."
 )
 

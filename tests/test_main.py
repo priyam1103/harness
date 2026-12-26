@@ -87,13 +87,14 @@ def test_subagent_turn_limit(tmp_path, monkeypatch):
         AIMessage("", tool_calls=[task]),
         AIMessage("", tool_calls=[ls]),
         AIMessage("", tool_calls=[ls]),
+        AIMessage("found two files"),       # the final report forced at the limit
         AIMessage("done"),
     ])
     graph = build_graph(model)
 
     result = invoke(graph, {"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t"}})
 
-    assert result["messages"][2].content == "Stopped: reached the 2-turn limit."
+    assert result["messages"][2].content == "[turn limit reached] found two files"
     assert result["messages"][-1].content == "done"
 
 
@@ -177,3 +178,64 @@ def test_session_cost_includes_subagents():
         AIMessage("local"),                                   # Ollama: no cost
     ]
     assert abs(session_cost(msgs) - 0.003) < 1e-9
+
+
+class OrchModel:
+    """Fake model for the orchestrator: fixed plan, every other call takes 0.2s."""
+
+    def __init__(self, plan):
+        self.plan = plan
+
+    def with_structured_output(self, schema, **kwargs):
+        plan = self.plan
+
+        class Structured:
+            async def ainvoke(self, messages):
+                return {"raw": AIMessage(""), "parsed": plan, "parsing_error": None}
+
+        return Structured()
+
+    def bind_tools(self, tools):
+        return self
+
+    async def ainvoke(self, messages):
+        await asyncio.sleep(0.2)
+        return AIMessage(f"done: {messages[-1].text[:30]}")
+
+
+def test_orchestrator_runs_workers_in_parallel_and_synthesizes():
+    import time
+    from harness.orchestrator import Plan, Subtask
+    plan = Plan(subtasks=[Subtask(title="part a", prompt="do a"), Subtask(title="part b", prompt="do b")])
+    graph = build_graph(OrchModel(plan), mode="orchestrate")
+
+    started = time.perf_counter()
+    result = invoke(graph, {"messages": [HumanMessage("big job")]}, {"configurable": {"thread_id": "t"}})
+    elapsed = time.perf_counter() - started
+
+    msgs = result["messages"]
+    assert [m.type for m in msgs] == ["human", "ai", "tool", "tool", "ai"]
+    assert sorted(m.text for m in msgs[2:4]) == ["done: do a", "done: do b"]
+    assert msgs[2].artifact[0].text in ("do a", "do b")          # worker transcript kept for the log
+    assert msgs[-1].text.startswith("done: Worker reports")
+    assert elapsed < 0.55  # 2 workers (0.2s each) + synthesis (0.2s): ~0.4s in parallel, ~0.6s in a row
+
+
+def test_orchestrator_answers_directly_without_subtasks():
+    from harness.orchestrator import Plan
+    graph = build_graph(OrchModel(Plan(subtasks=[])), mode="orchestrate")
+
+    result = invoke(graph, {"messages": [HumanMessage("hi")]}, {"configurable": {"thread_id": "t"}})
+
+    assert [m.type for m in result["messages"]] == ["human", "ai"]
+
+
+
+def test_turn_limit_keeps_work_as_final_report(tmp_path):
+    call = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "1"}
+    model = FakeModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("", tool_calls=[call]), AIMessage("summary so far")])
+    graph = build_graph(model, max_turns=2)
+
+    result = invoke(graph, {"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t"}})
+
+    assert result["messages"][-1].content == "[turn limit reached] summary so far"

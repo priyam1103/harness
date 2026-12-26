@@ -7,6 +7,9 @@ MAX_TURNS = 15
 # Most model calls one subagent may make for its job.
 SUBAGENT_MAX_TURNS = 8
 
+# Most workers the orchestrator may run in parallel for one prompt.
+MAX_WORKERS = 4
+
 # Tools that need the user's approval before they run (True = ask, False = auto-approve).
 INTERRUPT_ON = {
     "web_search": False,

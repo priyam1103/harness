@@ -17,6 +17,12 @@ class FallbackModel:
     def bind_tools(self, tools):
         return FallbackModel(self.primary.bind_tools(tools), self.fallback.bind_tools(tools))
 
+    def with_structured_output(self, schema, **kwargs):
+        return FallbackModel(
+            self.primary.with_structured_output(schema, **kwargs),
+            self.fallback.with_structured_output(schema, **kwargs),
+        )
+
     async def ainvoke(self, messages):
         try:
             return await self.primary.ainvoke(messages)
