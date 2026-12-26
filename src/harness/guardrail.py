@@ -17,6 +17,7 @@ INTERRUPT_ON = {
     "list_files": True,
     "task": False,  # starting a subagent; its own tool calls still ask
     "ask_user": False,  # asking you a question
+    "load_skill": False,  # reading a skill's instructions
 }
 
 

@@ -112,3 +112,21 @@ def test_ask_user_accepts_numbered_dict(monkeypatch):
     from harness.tools import ask_user
     monkeypatch.setattr("builtins.input", lambda prompt="": "1")
     assert ask_user.invoke({"question": "Which?", "options": {"1": "Thai", "2": "Greek"}}) == "Thai"
+
+
+def test_skills_index_and_load(tmp_path):
+    from harness.skills import make_skill_tool
+    (tmp_path / "greet").mkdir()
+    (tmp_path / "greet" / "SKILL.md").write_text("---\nname: greet\ndescription: Say hello nicely.\n---\nAlways wave.")
+
+    load_skill = make_skill_tool(str(tmp_path))
+
+    assert "- greet: Say hello nicely." in load_skill.description
+    assert "Always wave." not in load_skill.description  # body only sent on load
+    assert load_skill.invoke({"name": "greet"}).startswith("Always wave.")
+    assert "No skill named" in load_skill.invoke({"name": "nope"})
+
+
+def test_no_skills_dir_means_no_tool(tmp_path):
+    from harness.skills import make_skill_tool
+    assert make_skill_tool(str(tmp_path / "missing")) is None
