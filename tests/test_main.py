@@ -95,3 +95,20 @@ def test_subagent_turn_limit(tmp_path, monkeypatch):
 
     assert result["messages"][2].content == "Stopped: reached the 2-turn limit."
     assert result["messages"][-1].content == "done"
+
+
+def test_ask_user_returns_picked_option(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda prompt="": "2")
+    ask = {"name": "ask_user", "args": {"question": "Which?", "options": ["Italian", "Indian"]}, "id": "a1"}
+    graph = build_graph(FakeModel(responses=[AIMessage("", tool_calls=[ask]), AIMessage("Indian it is")]))
+
+    result = invoke(graph, {"messages": [HumanMessage("food")]}, {"configurable": {"thread_id": "t"}})
+
+    assert result["messages"][2].content == "Indian"
+    assert result["messages"][-1].content == "Indian it is"
+
+
+def test_ask_user_accepts_numbered_dict(monkeypatch):
+    from harness.tools import ask_user
+    monkeypatch.setattr("builtins.input", lambda prompt="": "1")
+    assert ask_user.invoke({"question": "Which?", "options": {"1": "Thai", "2": "Greek"}}) == "Thai"

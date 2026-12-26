@@ -16,14 +16,20 @@ INTERRUPT_ON = {
     "delete_file": True,
     "list_files": True,
     "task": False,  # starting a subagent; its own tool calls still ask
+    "ask_user": False,  # asking you a question
 }
+
+
+def flush_input() -> None:
+    """Drop keys typed while the model was thinking."""
+    if sys.stdin.isatty():
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
 
 
 def ask_permission(call) -> bool:
     if not INTERRUPT_ON.get(call["name"], True):
         return True
-    if sys.stdin.isatty():
-        termios.tcflush(sys.stdin, termios.TCIFLUSH)  # drop keys typed while the model was thinking
+    flush_input()
     try:
         answer = input("  Allow? [y/N] ").strip().lower()
     except EOFError:

@@ -5,6 +5,8 @@ from urllib.parse import parse_qs, quote_plus, urlparse
 from langchain.tools import tool
 from playwright.async_api import async_playwright
 
+from harness.guardrail import flush_input
+
 
 @tool
 def read_file(path: str) -> str:
@@ -76,6 +78,25 @@ async def web_search(query: str) -> str:
             )
         await browser.close()
     return "\n\n".join(results) or "No results (Bing may have shown a bot check)."
+
+
+@tool
+def ask_user(question: str, options: list[str] | dict[str, str] | None = None) -> str:
+    """Ask the user a question when their request is ambiguous and the answer changes what you do.
+    Give 2-4 short options; the user may also type their own answer.
+    Don't ask about things you can reasonably assume."""
+    options = list(options.values()) if isinstance(options, dict) else options or []
+    print(f"\n? {question}")
+    for i, option in enumerate(options, 1):
+        print(f"  {i}. {option}")
+    flush_input()
+    try:
+        answer = input("  > ").strip()
+    except EOFError:
+        return "The user did not answer."
+    if answer.isdigit() and 1 <= int(answer) <= len(options):
+        return options[int(answer) - 1]
+    return answer or "The user did not answer."
 
 
 TOOLS = [read_file, write_file, create_file, delete_file, list_files, web_search]
