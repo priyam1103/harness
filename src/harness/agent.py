@@ -1,4 +1,5 @@
 import asyncio
+import time
 import uuid
 
 from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -29,10 +30,14 @@ def usage_line(msg) -> str:
     return "[request: " + " · ".join(parts) + "]"
 
 
-async def run_agent(model, messages, tools, system_prompt, approve, max_turns, label="", on_loop=None):
+async def run_agent(model, messages, tools, system_prompt, approve, max_turns, label="", on_loop=None,
+                    deadline=None, checkpoint=None, status=None):
     """The agent loop. Returns only the new messages it added.
     on_loop(call) -> "continue" | "change" | "stop" decides what happens when a loop is detected;
-    without it (workers, subagents) the agent is stopped and asked for a final report."""
+    without it (workers, subagents) the agent is stopped and asked for a final report.
+    deadline: time.monotonic() value after which the agent is asked for its final report.
+    checkpoint: saves the messages after every step, so a failed agent can resume (see supervisor.py).
+    status: progress the watchdog reads (step, last progress, waiting on the user)."""
     model = model.bind_tools(tools)
     by_name = {t.name: t for t in tools}
     pad = f"  ↳ [{label}] " if label else ""
@@ -40,6 +45,22 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
     start = len(messages)
     guard = LoopGuard()
     turns = 0
+
+    def step_done():  # after every model reply and tool result: save, and tell the watchdog we moved
+        if checkpoint:
+            checkpoint.save(messages)
+        if status:
+            status.step, status.last_progress = turns, time.monotonic()
+
+    async def waiting_on_user(fn, call):  # the watchdog must not treat waiting for you as being stuck
+        if status:
+            status.waiting = True
+        try:
+            return await asyncio.to_thread(fn, call)
+        finally:
+            if status:
+                status.waiting = False
+                status.last_progress = time.monotonic()
 
     async def final_report(tag, nudge_text, fallback):
         # One last call, so the work done so far isn't lost: ask for a report instead of more tools.
@@ -51,6 +72,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
             usage_metadata=final.usage_metadata,
             response_metadata=final.response_metadata,
         ))
+        step_done()
 
     while True:
         turns += 1
@@ -60,6 +82,14 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                 f"You reached the {max_turns}-turn limit. Don't call any more tools. "
                 "Reply now with a final report of what you did and found so far.",
                 f"Stopped: reached the {max_turns}-turn limit.",
+            )
+            break
+        if deadline and time.monotonic() > deadline:
+            await final_report(
+                "time limit reached",
+                "You reached your time limit. Don't call any more tools. "
+                "Reply now with a final report of what you did and found so far.",
+                "Stopped: reached the time limit.",
             )
             break
 
@@ -79,6 +109,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                 )
             response.invalid_tool_calls = []
         calls = response.tool_calls
+        step_done()  # saved with its tool calls still unanswered: recovery knows they were interrupted
         if not calls:
             break
 
@@ -95,7 +126,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
             if guard.should_escalate(call):
                 async with PROMPT_LOCK:
                     print(f"\n{pad}⚠ loop: {call['name']}({args}) repeated {ESCALATE_AT}× with the same result", flush=True)
-                    choice = await asyncio.to_thread(on_loop, call) if on_loop else "stop"
+                    choice = await waiting_on_user(on_loop, call) if on_loop else "stop"
                 guard.reset(call)
                 if choice == "stop":
                     messages.append(ToolMessage("Not run: stopped because of a loop.", tool_call_id=call["id"]))
@@ -124,7 +155,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                 async with PROMPT_LOCK:
                     print(f"\n{pad}● {call['name']}({args})", flush=True)
                     # in a thread, so other workers keep running while you answer
-                    allowed = await asyncio.to_thread(approve, call)
+                    allowed = await waiting_on_user(approve, call)
                 if not allowed:
                     msg = ToolMessage("User denied permission for this action.", tool_call_id=call["id"])
                     note = None
@@ -141,6 +172,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
             more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
             print(f"{pad}  ⎿ {lines[0][:100]}{more}", flush=True)
             messages.append(msg)
+            step_done()
 
         if stopped:
             await final_report(

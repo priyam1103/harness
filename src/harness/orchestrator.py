@@ -6,7 +6,7 @@ from langgraph.graph import START, END, MessagesState, StateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, Field
 
-from harness.agent import run_agent
+from harness.supervisor import DEFAULT_TIME_LIMIT, clamp_time_limit, run_supervised
 from harness.guardrail import MAX_WORKERS, SUBAGENT_MAX_TURNS
 from harness.subagent import SUBAGENT_PROMPT
 
@@ -30,6 +30,10 @@ SYNTH_PROMPT = (
 class Subtask(BaseModel):
     title: str = Field(description="3-5 word label")
     prompt: str = Field(description="complete instructions for the worker")
+    time_limit_s: int = Field(
+        default=DEFAULT_TIME_LIMIT,
+        description="seconds this job should take, 30-600: about 60 for a quick lookup, 240 for multi-step research",
+    )
 
 
 class Plan(BaseModel):
@@ -56,10 +60,12 @@ class Orchestrator:
         if plan is None:  # model returned something unparseable: one worker gets the whole request
             plan = Plan(subtasks=[Subtask(title="whole request", prompt=history[-1].text)])
         subtasks = plan.subtasks[: self.max_workers]
-        print(f"\n● plan: {len(subtasks)} worker(s)" + "".join(f"\n  - {s.title}" for s in subtasks), flush=True)
+        print(f"\n● plan: {len(subtasks)} worker(s)"
+              + "".join(f"\n  - {s.title} ({clamp_time_limit(s.time_limit_s)}s)" for s in subtasks), flush=True)
         # Recorded as task calls, so history, logs, tokens and cost treat workers like subagents.
         calls = [
-            {"name": "task", "args": {"description": s.title, "prompt": s.prompt}, "id": f"w-{uuid.uuid4().hex[:8]}"}
+            {"name": "task", "args": {"description": s.title, "prompt": s.prompt,
+                                      "time_limit_s": clamp_time_limit(s.time_limit_s)}, "id": f"w-{uuid.uuid4().hex[:8]}"}
             for s in subtasks
         ]
         msg = AIMessage(
@@ -79,11 +85,11 @@ class Orchestrator:
     async def worker(self, state: dict):
         call = state["call"]
         first = HumanMessage(call["args"]["prompt"])
-        new = await run_agent(
+        transcript = await run_supervised(
             self.model, [first], self.tools, SUBAGENT_PROMPT, self.approve, SUBAGENT_MAX_TURNS,
-            label=call["args"]["description"],
+            call["args"]["description"], call["args"].get("time_limit_s", DEFAULT_TIME_LIMIT),
         )
-        report = ToolMessage(new[-1].text, tool_call_id=call["id"], name="task", artifact=[first, *new])
+        report = ToolMessage(transcript[-1].text, tool_call_id=call["id"], name="task", artifact=transcript)
         return {"messages": [report]}
 
     async def synthesize(self, state: MessagesState):

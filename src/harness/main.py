@@ -14,6 +14,7 @@ from harness.guardrail import ask_loop, ask_permission
 from harness.mcp import load_mcp_tools
 from harness.models import load_model
 from harness.skills import make_skill_tool
+from harness.supervisor import watchdog
 
 DEFAULT_MODEL = "openrouter:deepseek/deepseek-v4.1-flash-1214"
 
@@ -83,7 +84,11 @@ async def run() -> None:
 
         try:
             started = time.perf_counter()
-            result = await graph.ainvoke({"messages": [HumanMessage(prompt)]}, config)
+            watch = asyncio.create_task(watchdog())  # status every 30s, recovers stuck workers
+            try:
+                result = await graph.ainvoke({"messages": [HumanMessage(prompt)]}, config)
+            finally:
+                watch.cancel()
         except Exception as e:  # e.g. bad API key, rate limit, model offline
             print(f"\nerror> {type(e).__name__}: {e}")
             continue

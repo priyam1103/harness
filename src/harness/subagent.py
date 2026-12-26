@@ -1,7 +1,7 @@
 from langchain.messages import HumanMessage
 from langchain.tools import tool
 
-from harness.agent import run_agent
+from harness.supervisor import DEFAULT_TIME_LIMIT, run_supervised
 from harness.guardrail import SUBAGENT_MAX_TURNS
 
 SUBAGENT_PROMPT = (
@@ -15,12 +15,15 @@ SUBAGENT_PROMPT = (
 
 def make_task_tool(model, tools, approve):
     @tool(response_format="content_and_artifact")
-    async def task(description: str, prompt: str):
+    async def task(description: str, prompt: str, time_limit_s: int = DEFAULT_TIME_LIMIT):
         """Hand a self-contained job to a subagent with its own fresh context.
         Use for large jobs with separate parts. description: 3-5 word label.
-        prompt: complete instructions; the subagent sees nothing else."""
+        prompt: complete instructions; the subagent sees nothing else.
+        time_limit_s: seconds the job should take (30-600), e.g. 60 for a quick lookup, 240 for research."""
         first = HumanMessage(prompt)
-        new = await run_agent(model, [first], tools, SUBAGENT_PROMPT, approve, SUBAGENT_MAX_TURNS, label=description)
-        return new[-1].text, [first, *new]
+        transcript = await run_supervised(
+            model, [first], tools, SUBAGENT_PROMPT, approve, SUBAGENT_MAX_TURNS, description, time_limit_s
+        )
+        return transcript[-1].text, transcript
 
     return task

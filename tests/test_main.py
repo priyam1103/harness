@@ -305,3 +305,84 @@ def test_wrong_arguments_are_marked_as_error():
                                 [HumanMessage("go")], TOOLS, "", lambda c: True, 5))
 
     assert new[1].status == "error" and "Field required" in new[1].text
+
+
+class FlakyModel(FakeModel):
+    """Fails on chosen call numbers, otherwise behaves like FakeModel."""
+    fail_on: set = set()
+    calls: int = 0
+
+    async def ainvoke(self, *a, **k):
+        self.calls += 1
+        if self.calls in self.fail_on:
+            raise RuntimeError("provider down")
+        return await super().ainvoke(*a, **k)
+
+
+def test_failed_worker_recovers_from_its_checkpoint(tmp_path):
+    from harness.supervisor import run_supervised
+    call = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "1"}
+    model = FlakyModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("done")], fail_on={2})
+
+    transcript = asyncio.run(run_supervised(model, [HumanMessage("go")], TOOLS, "", lambda c: True, 8, "w", 60))
+
+    types = [m.type for m in transcript]
+    assert types == ["human", "ai", "tool", "ai"]       # the list_files result from before the failure was kept
+    assert transcript[-1].content == "done"
+    assert model.calls == 3                             # 1 ok, 1 failed, 1 after recovery (not restarted from scratch)
+
+
+def test_worker_fails_cleanly_after_max_recoveries():
+    from harness.supervisor import MAX_RECOVERIES, run_supervised
+    model = FlakyModel(responses=[AIMessage("x")], fail_on=set(range(1, 10)))
+
+    transcript = asyncio.run(run_supervised(model, [HumanMessage("go")], TOOLS, "", lambda c: True, 8, "w", 60))
+
+    assert transcript[-1].content.startswith("[worker failed] RuntimeError: provider down")
+    assert model.calls == MAX_RECOVERIES + 1
+
+
+def test_time_limit_asks_for_final_report():
+    import time
+    model = FakeModel(responses=[AIMessage("report of what I found")])
+    new = asyncio.run(run_agent(model, [HumanMessage("go")], TOOLS, "", lambda c: True, 8, deadline=time.monotonic() - 1))
+
+    assert new[-1].content == "[time limit reached] report of what I found"
+
+
+def test_interrupted_tool_calls_get_answered_on_recovery():
+    from harness.supervisor import answer_interrupted_calls
+    ai = AIMessage("", tool_calls=[{"name": "web_search", "args": {"query": "x"}, "id": "a"},
+                                   {"name": "write_file", "args": {"path": "p", "content": "c"}, "id": "b"}])
+    fixed = answer_interrupted_calls([HumanMessage("go"), ai])
+
+    assert "Call it again" in fixed[2].text and fixed[2].tool_call_id == "a"            # read-only: safe to redo
+    assert "may or may not have happened" in fixed[3].text and fixed[3].tool_call_id == "b"
+
+
+def test_watchdog_cancels_stuck_agents_but_not_ones_waiting_for_you():
+    from harness import supervisor
+
+    async def scenario():
+        stuck = supervisor.Status("stuck", 60, 8)
+        waiting = supervisor.Status("waiting", 60, 8, waiting=True)
+        for s in (stuck, waiting):
+            s.task = asyncio.create_task(asyncio.sleep(10))
+            s.last_progress -= supervisor.STALL_AFTER + 1
+            supervisor.ACTIVE[id(s)] = s
+        try:
+            cancelled = supervisor.check_stalls()
+            await asyncio.sleep(0)
+            return cancelled, stuck, waiting
+        finally:
+            for s in (stuck, waiting):
+                s.task.cancel()
+                supervisor.ACTIVE.pop(id(s), None)
+
+    cancelled, stuck, waiting = asyncio.run(scenario())
+    assert cancelled == [stuck] and stuck.stalled and not waiting.stalled
+
+
+def test_time_limit_is_clamped():
+    from harness.supervisor import clamp_time_limit
+    assert (clamp_time_limit(5), clamp_time_limit(9999), clamp_time_limit("abc"), clamp_time_limit(90)) == (30, 600, 120, 90)
