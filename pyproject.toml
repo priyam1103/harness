@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "harness"
 version = "0.1.0"
-description = "A basic Python project."
+description = "A terminal agent harness built with LangChain and LangGraph"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
