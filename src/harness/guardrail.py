@@ -7,8 +7,11 @@ MAX_TURNS = 15
 # Most model calls one subagent may make for its job.
 SUBAGENT_MAX_TURNS = 8
 
-# Most workers the orchestrator may run in parallel for one prompt.
+# Most workers the lead may run in parallel in one delegate call.
 MAX_WORKERS = 4
+
+# Most rounds of delegate/revise the lead may use for one request.
+MAX_REVIEW_ROUNDS = 3
 
 # Tools that need the user's approval before they run (True = ask, False = auto-approve).
 INTERRUPT_ON = {
@@ -19,6 +22,8 @@ INTERRUPT_ON = {
     "delete_file": True,
     "list_files": False,
     "task": False,  # starting a subagent; its own tool calls still ask
+    "delegate": False,  # handing jobs to workers; their own tool calls still ask
+    "revise": False,  # sending a worker back with feedback
     "ask_user": False,  # asking you a question
     "load_skill": False,  # reading a skill's instructions
 }

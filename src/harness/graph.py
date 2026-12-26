@@ -2,10 +2,10 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, END, MessagesState, StateGraph
 
-from harness.agent import run_agent
 from harness.guardrail import MAX_TURNS
-from harness.orchestrator import Orchestrator
+from harness.lead import LEAD_PROMPT, make_lead_tools
 from harness.subagent import make_task_tool
+from harness.supervisor import run_supervised
 from harness.tools import TOOLS, ask_user
 
 SYSTEM_PROMPT = (
@@ -17,14 +17,24 @@ SYSTEM_PROMPT = (
 
 
 def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_TURNS, extra_tools=(), mode="single", on_loop=None):
+    """single: one agent, with subagents run one at a time via the task tool.
+    orchestrate: a lead agent that works itself or delegates to parallel workers, reviews, and answers."""
     tools = [*TOOLS, *extra_tools]
-    if mode == "orchestrate":
-        return Orchestrator(model, tools, approve).build_graph()
-    main_tools = [*tools, make_task_tool(model, tools, approve), ask_user]
+
+    def tools_and_prompt():
+        if mode == "orchestrate":  # fresh lead tools per request, so its workers and rounds start over
+            return [*tools, *make_lead_tools(model, tools, approve), ask_user], LEAD_PROMPT
+        return [*tools, make_task_tool(model, tools, approve), ask_user], SYSTEM_PROMPT
 
     async def agent(state: MessagesState):
-        new = await run_agent(model, state["messages"], main_tools, SYSTEM_PROMPT, approve, max_turns, on_loop=on_loop)
-        return {"messages": new}
+        # Supervised like workers: checkpoints and recovery, so a failure doesn't drop the whole turn.
+        history = state["messages"]
+        agent_tools, prompt = tools_and_prompt()
+        transcript = await run_supervised(
+            model, history, agent_tools, prompt, approve, max_turns, "lead" if mode == "orchestrate" else "main",
+            None, on_loop=on_loop, show_label=False,
+        )
+        return {"messages": transcript[len(history):]}
 
     builder = StateGraph(MessagesState)
     builder.add_node("agent", agent)

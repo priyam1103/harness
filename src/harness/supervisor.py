@@ -46,7 +46,13 @@ class Checkpoint:
         tmp.replace(self.path)
 
     def load(self):
-        return messages_from_dict(json.loads(self.path.read_text())) if self.path.exists() else None
+        if not self.path.exists():
+            return None
+        try:
+            return messages_from_dict(json.loads(self.path.read_text()))
+        except Exception as e:  # corrupt file: start over from the original prompt rather than crash
+            print(f"\n⚠ checkpoint {self.path.name} is unreadable ({type(e).__name__}); starting over", flush=True)
+            return None
 
 
 def answer_interrupted_calls(messages):
@@ -67,7 +73,7 @@ def answer_interrupted_calls(messages):
 class Status:
     """What the watchdog sees about one running agent."""
     label: str
-    time_limit: int
+    time_limit: int | None
     max_turns: int
     started: float = field(default_factory=time.monotonic)
     last_progress: float = field(default_factory=time.monotonic)
@@ -80,25 +86,27 @@ class Status:
 ACTIVE: dict[int, Status] = {}  # every supervised agent currently running
 
 
-async def run_supervised(model, first_messages, tools, system_prompt, approve, max_turns, label, time_limit):
-    """Run an agent with checkpoints and up to MAX_RECOVERIES restarts. Returns its full transcript."""
-    time_limit = clamp_time_limit(time_limit)
+async def run_supervised(model, first_messages, tools, system_prompt, approve, max_turns, label, time_limit,
+                         on_loop=None, show_label=True):
+    """Run an agent with checkpoints and up to MAX_RECOVERIES restarts. Returns its full transcript.
+    time_limit=None means no time limit (the main agent); show_label=False keeps its output untagged."""
+    time_limit = clamp_time_limit(time_limit) if time_limit is not None else None
     checkpoint = Checkpoint(label)
     status = Status(label, time_limit, max_turns)
     ACTIVE[id(status)] = status
-    deadline = status.started + time_limit
-    pad = f"  ↳ [{label}] "
+    deadline = status.started + time_limit if time_limit else None
+    pad = f"  ↳ [{label}] " if show_label else ""
     try:
         for attempt in range(MAX_RECOVERIES + 1):
             saved = checkpoint.load()
             messages = answer_interrupted_calls(saved) if saved else list(first_messages)
             status.stalled, status.last_progress = False, time.monotonic()
             status.task = asyncio.create_task(run_agent(
-                model, messages, tools, system_prompt, approve, max_turns, label=label,
-                deadline=deadline, checkpoint=checkpoint, status=status,
+                model, messages, tools, system_prompt, approve, max_turns, label=label if show_label else "",
+                on_loop=on_loop, deadline=deadline, checkpoint=checkpoint, status=status,
             ))
             # hard limit: the time limit plus grace, for a step stuck where the soft check can't run
-            hard = max(deadline - time.monotonic(), 0) + HARD_LIMIT_GRACE
+            hard = max(deadline - time.monotonic(), 0) + HARD_LIMIT_GRACE if deadline else None
             try:
                 new = await asyncio.wait_for(status.task, hard)
                 return [*messages, *new]
@@ -117,7 +125,8 @@ async def run_supervised(model, first_messages, tools, system_prompt, approve, m
             else:
                 print(f"\n{pad}✗ failed ({reason}) after {MAX_RECOVERIES} recoveries", flush=True)
         transcript = checkpoint.load() or list(first_messages)
-        return [*answer_interrupted_calls(transcript), AIMessage(f"[worker failed] {reason}. Its partial work is above.")]
+        who = "worker" if show_label else "agent"
+        return [*answer_interrupted_calls(transcript), AIMessage(f"[{who} failed] {reason}. Its partial work is above.")]
     finally:
         ACTIVE.pop(id(status), None)
 
@@ -137,7 +146,8 @@ def status_line(now: float | None = None) -> str:
     now = now or time.monotonic()
     parts = []
     for s in ACTIVE.values():
-        part = f"{s.label}: step {s.step}/{s.max_turns} · {now - s.started:.0f}s/{s.time_limit}s"
+        limit = f"/{s.time_limit}s" if s.time_limit else ""
+        part = f"{s.label}: step {s.step}/{s.max_turns} · {now - s.started:.0f}s{limit}"
         if s.waiting:
             part += " (waiting for you)"
         elif now - s.last_progress > WATCH_EVERY:

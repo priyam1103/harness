@@ -1,5 +1,6 @@
 import asyncio
 import os
+import signal
 import textwrap
 import time
 from datetime import datetime
@@ -82,16 +83,22 @@ async def run() -> None:
         if prompt == "/exit":
             break
 
+        started = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        watch = asyncio.create_task(watchdog())  # status every 30s, recovers stuck workers
+        send = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(prompt)]}, config))
+        loop.add_signal_handler(signal.SIGINT, send.cancel)  # Ctrl+C cancels this request, not Harness
         try:
-            started = time.perf_counter()
-            watch = asyncio.create_task(watchdog())  # status every 30s, recovers stuck workers
-            try:
-                result = await graph.ainvoke({"messages": [HumanMessage(prompt)]}, config)
-            finally:
-                watch.cancel()
+            result = await send
+        except asyncio.CancelledError:
+            print("\ncancelled> stopped this request; your session is still here")
+            continue
         except Exception as e:  # e.g. bad API key, rate limit, model offline
             print(f"\nerror> {type(e).__name__}: {e}")
             continue
+        finally:
+            loop.remove_signal_handler(signal.SIGINT)
+            watch.cancel()
         print(f"\nai> {result['messages'][-1].content}")
         used = context_used(result["messages"])
         total = session_cost(result["messages"])

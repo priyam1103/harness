@@ -182,57 +182,6 @@ def test_session_cost_includes_subagents():
     assert abs(session_cost(msgs) - 0.003) < 1e-9
 
 
-class OrchModel:
-    """Fake model for the orchestrator: fixed plan, every other call takes 0.2s."""
-
-    def __init__(self, plan):
-        self.plan = plan
-
-    def with_structured_output(self, schema, **kwargs):
-        plan = self.plan
-
-        class Structured:
-            async def ainvoke(self, messages):
-                return {"raw": AIMessage(""), "parsed": plan, "parsing_error": None}
-
-        return Structured()
-
-    def bind_tools(self, tools):
-        return self
-
-    async def ainvoke(self, messages):
-        await asyncio.sleep(0.2)
-        return AIMessage(f"done: {messages[-1].text[:30]}")
-
-
-def test_orchestrator_runs_workers_in_parallel_and_synthesizes():
-    import time
-    from harness.orchestrator import Plan, Subtask
-    plan = Plan(subtasks=[Subtask(title="part a", prompt="do a"), Subtask(title="part b", prompt="do b")])
-    graph = build_graph(OrchModel(plan), mode="orchestrate")
-
-    started = time.perf_counter()
-    result = invoke(graph, {"messages": [HumanMessage("big job")]}, {"configurable": {"thread_id": "t"}})
-    elapsed = time.perf_counter() - started
-
-    msgs = result["messages"]
-    assert [m.type for m in msgs] == ["human", "ai", "tool", "tool", "ai"]
-    assert sorted(m.text for m in msgs[2:4]) == ["done: do a", "done: do b"]
-    assert msgs[2].artifact[0].text in ("do a", "do b")          # worker transcript kept for the log
-    assert msgs[-1].text.startswith("done: Worker reports")
-    assert elapsed < 0.55  # 2 workers (0.2s each) + synthesis (0.2s): ~0.4s in parallel, ~0.6s in a row
-
-
-def test_orchestrator_answers_directly_without_subtasks():
-    from harness.orchestrator import Plan
-    graph = build_graph(OrchModel(Plan(subtasks=[])), mode="orchestrate")
-
-    result = invoke(graph, {"messages": [HumanMessage("hi")]}, {"configurable": {"thread_id": "t"}})
-
-    assert [m.type for m in result["messages"]] == ["human", "ai"]
-
-
-
 def test_turn_limit_keeps_work_as_final_report(tmp_path):
     call = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "1"}
     model = FakeModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("", tool_calls=[call]), AIMessage("summary so far")])
@@ -386,3 +335,148 @@ def test_watchdog_cancels_stuck_agents_but_not_ones_waiting_for_you():
 def test_time_limit_is_clamped():
     from harness.supervisor import clamp_time_limit
     assert (clamp_time_limit(5), clamp_time_limit(9999), clamp_time_limit("abc"), clamp_time_limit(90)) == (30, 600, 120, 90)
+
+
+def test_corrupt_checkpoint_starts_over_instead_of_crashing():
+    from harness.supervisor import Checkpoint
+    cp = Checkpoint("w")
+    cp.path.parent.mkdir(parents=True, exist_ok=True)
+    cp.path.write_text("{not json")
+    assert cp.load() is None
+
+
+def test_main_agent_recovers_and_keeps_the_turn(tmp_path):
+    call = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "1"}
+    model = FlakyModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("answer")], fail_on={2})
+    graph = build_graph(model)
+
+    result = invoke(graph, {"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t"}})
+
+    assert [m.type for m in result["messages"]] == ["human", "ai", "tool", "ai"]
+    assert result["messages"][-1].content == "answer"
+
+
+def test_main_agent_failure_does_not_crash_the_send():
+    model = FlakyModel(responses=[AIMessage("x")], fail_on=set(range(1, 10)))
+    graph = build_graph(model)
+
+    result = invoke(graph, {"messages": [HumanMessage("go")]}, {"configurable": {"thread_id": "t"}})
+
+    assert result["messages"][-1].content.startswith("[agent failed]")
+
+
+def test_failing_mcp_server_is_skipped(tmp_path):
+    import json, sys
+    from harness.mcp import load_mcp_tools
+    server = tmp_path / "srv.py"
+    server.write_text(
+        "from fastmcp import FastMCP\nmcp = FastMCP('ok')\n"
+        "@mcp.tool\ndef add(a: int, b: int) -> int:\n    '''Add.'''\n    return a + b\n"
+        "if __name__ == '__main__':\n    mcp.run(show_banner=False)\n"
+    )
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(json.dumps({"mcpServers": {
+        "good": {"command": sys.executable, "args": [str(server)]},
+        "bad": {"command": "/nonexistent/server"},
+    }}))
+
+    tools = asyncio.run(load_mcp_tools(str(cfg)))
+
+    assert [t.name for t in tools] == ["good_add"]
+    assert "3" in str(asyncio.run(tools[0].ainvoke({"a": 1, "b": 2})))   # renamed tool still calls the server
+
+
+class SlowEcho(FakeModel):
+    """Worker fake: takes 0.2s and reports how many messages it was given."""
+
+    async def ainvoke(self, messages, *a, **k):
+        await asyncio.sleep(0.2)
+        return AIMessage(f"seen {len(messages)}")
+
+
+def lead_call(tool, args):
+    return asyncio.run(tool.ainvoke({"name": tool.name, "args": args, "id": "c1", "type": "tool_call"}))
+
+
+def test_delegate_runs_workers_in_parallel():
+    import time
+    from harness.lead import make_lead_tools
+    delegate, _ = make_lead_tools(SlowEcho(responses=[AIMessage("x")]), TOOLS, lambda c: True)
+
+    started = time.perf_counter()
+    msg = lead_call(delegate, {"tasks": [{"title": "a", "prompt": "do a"}, {"title": "b", "prompt": "do b"}]})
+    elapsed = time.perf_counter() - started
+
+    assert "[w1] a" in msg.text and "[w2] b" in msg.text
+    assert elapsed < 0.35  # two 0.2s workers side by side, not one after the other
+
+
+def test_revise_continues_the_workers_own_conversation():
+    from harness.lead import make_lead_tools
+
+    async def scenario():
+        delegate, revise = make_lead_tools(SlowEcho(responses=[AIMessage("x")]), TOOLS, lambda c: True)
+        await delegate.ainvoke({"name": "delegate", "args": {"tasks": [{"title": "a", "prompt": "do a"}]}, "id": "1", "type": "tool_call"})
+        return await revise.ainvoke({"name": "revise", "args": {"worker_id": "w1", "feedback": "add sources"}, "id": "2", "type": "tool_call"})
+
+    msg = asyncio.run(scenario())
+    assert "seen 2" not in msg.text and "seen 4" in msg.text           # system + task + its reply + feedback
+    assert [m.text for m in msg.artifact[1:]] == ["add sources", "seen 4"]  # only the new work is logged/costed
+
+
+def test_lead_review_rounds_are_capped():
+    from harness.guardrail import MAX_REVIEW_ROUNDS
+    from harness.lead import make_lead_tools
+
+    async def scenario():
+        delegate, _ = make_lead_tools(SlowEcho(responses=[AIMessage("x")]), TOOLS, lambda c: True)
+        out = []
+        for i in range(MAX_REVIEW_ROUNDS + 1):
+            out.append(await delegate.ainvoke({"name": "delegate", "args": {"tasks": [{"title": "a", "prompt": "p"}]},
+                                               "id": str(i), "type": "tool_call"}))
+        return out
+
+    results = asyncio.run(scenario())
+    assert all("[w" in r.text for r in results[:MAX_REVIEW_ROUNDS])
+    assert "Review limit reached" in results[-1].text
+
+
+def test_lead_mode_delegates_then_answers_itself():
+    call = {"name": "delegate", "args": {"tasks": [{"title": "a", "prompt": "do a"}, {"title": "b", "prompt": "do b"}]}, "id": "d1"}
+    model = FakeModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("report"), AIMessage("report"), AIMessage("final answer")])
+    graph = build_graph(model, mode="orchestrate")
+
+    result = invoke(graph, {"messages": [HumanMessage("big job")]}, {"configurable": {"thread_id": "t"}})
+
+    msgs = result["messages"]
+    assert [m.type for m in msgs] == ["human", "ai", "tool", "ai"]
+    assert "[w1] a" in msgs[2].text and "[w2] b" in msgs[2].text
+    assert msgs[-1].content == "final answer"                         # the lead wrote the answer itself
+
+
+def test_waiting_on_workers_is_not_stuck():
+    from harness import supervisor
+
+    seen = {}
+
+    class Peek(FakeModel):
+        pass
+
+    async def scenario():
+        status = supervisor.Status("lead", None, 8)
+
+        from langchain.tools import tool
+
+        @tool
+        async def delegate(x: str) -> str:
+            """Pretend to wait on workers."""
+            seen["waiting"] = status.waiting
+            return "reports"
+
+        call = {"name": "delegate", "args": {"x": "y"}, "id": "1"}
+        await run_agent(Peek(responses=[AIMessage("", tool_calls=[call]), AIMessage("done")]),
+                        [HumanMessage("go")], [delegate], "", lambda c: True, 5, status=status)
+        return status
+
+    status = asyncio.run(scenario())
+    assert seen["waiting"] is True and status.waiting is False
