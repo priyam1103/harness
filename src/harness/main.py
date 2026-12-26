@@ -6,16 +6,14 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from langchain.messages import AIMessage, HumanMessage
-from langchain_ollama import ChatOllama
 
 from harness.graph import build_graph
 from harness.guardrail import ask_permission
 from harness.mcp import load_mcp_tools
+from harness.models import load_model
 from harness.skills import make_skill_tool
 
-DEFAULT_MODEL = "gemma4:12b"
-NUM_CTX = int(os.environ.get("HARNESS_NUM_CTX", 32768))  # Ollama context window, in tokens
-
+DEFAULT_MODEL = "openrouter:deepseek/deepseek-v4.1-flash-1214"
 
 def tokens_used(messages) -> int:
     """All tokens the model processed, including subagents."""
@@ -39,10 +37,11 @@ def context_used(messages) -> int:
 async def run() -> None:
     load_dotenv()
     model_name = os.environ.get("HARNESS_MODEL", DEFAULT_MODEL)
+    model, context_window, model_name = load_model(model_name)
     mcp_tools = await load_mcp_tools()
     skill_tool = make_skill_tool()
     extra_tools = [*mcp_tools, *([skill_tool] if skill_tool else [])]
-    graph = build_graph(ChatOllama(model=model_name, num_ctx=NUM_CTX), approve=ask_permission, extra_tools=extra_tools)
+    graph = build_graph(model, approve=ask_permission, extra_tools=extra_tools)
     config = {"configurable": {"thread_id": "terminal"}}
 
     log_path = Path("logs") / f"session-{datetime.now():%Y%m%d-%H%M%S}.log"
@@ -67,10 +66,14 @@ async def run() -> None:
         if prompt == "/exit":
             break
 
-        result = await graph.ainvoke({"messages": [HumanMessage(prompt)]}, config)
+        try:
+            result = await graph.ainvoke({"messages": [HumanMessage(prompt)]}, config)
+        except Exception as e:  # e.g. bad API key, rate limit, model offline
+            print(f"\nerror> {type(e).__name__}: {e}")
+            continue
         print(f"\nai> {result['messages'][-1].content}")
         used = context_used(result["messages"])
-        print(f"\n[context {used:,} / {NUM_CTX:,} tokens ({used / NUM_CTX:.0%}) · session {tokens_used(result['messages']):,} tokens]")
+        print(f"\n[context {used:,} / {context_window:,} tokens ({used / context_window:.0%}) · session {tokens_used(result['messages']):,} tokens]")
 
         for m in result["messages"][logged:]:
             log.write(m.pretty_repr() + "\n")

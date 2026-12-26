@@ -130,3 +130,38 @@ def test_skills_index_and_load(tmp_path):
 def test_no_skills_dir_means_no_tool(tmp_path):
     from harness.skills import make_skill_tool
     assert make_skill_tool(str(tmp_path / "missing")) is None
+
+
+def test_load_model_picks_provider(monkeypatch):
+    from harness import models
+    monkeypatch.setenv("OPENROUTER_API_KEY", "dummy")
+    monkeypatch.setattr(models, "openrouter_context", lambda name: 1234)
+
+    m, _, _ = models.load_model("gemma4:12b")                   # no prefix -> Ollama
+    assert type(m).__name__ == "ChatOllama" and m.model == "gemma4:12b"
+    m, _, _ = models.load_model("ollama:llama3.2:1b")
+    assert type(m).__name__ == "ChatOllama" and m.model == "llama3.2:1b"
+    m, window, _ = models.load_model("openrouter:qwen/qwen3-coder:free")
+    assert type(m.primary).__name__ == "ChatOpenRouter" and window == 1234
+    assert type(m.fallback).__name__ == "ChatOllama"
+
+
+def test_openrouter_falls_back_to_ollama(monkeypatch):
+    from harness import models
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)    # no key -> can't start
+    monkeypatch.setattr(models, "openrouter_context", lambda name: 1234)
+
+    m, window, name = models.load_model("openrouter:qwen/qwen3-coder:free")
+
+    assert type(m).__name__ == "ChatOllama" and name == models.FALLBACK
+
+
+def test_fallback_model_used_when_primary_call_fails():
+    from harness.models import FallbackModel
+
+    class Broken(FakeModel):
+        async def ainvoke(self, *a, **k):
+            raise RuntimeError("rate limited")
+
+    m = FallbackModel(Broken(responses=[AIMessage("x")]), FakeModel(responses=[AIMessage("local")]))
+    assert asyncio.run(m.bind_tools([]).ainvoke([HumanMessage("hi")])).content == "local"

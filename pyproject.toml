@@ -12,6 +12,7 @@ dependencies = [
     "langchain[mcp]",
     "langgraph",
     "langchain-ollama",
+    "langchain-openrouter",
     "python-dotenv",
     "playwright",
 ]
