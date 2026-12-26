@@ -7,6 +7,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from langchain.messages import AIMessage, HumanMessage
 
+from harness.agent import usage_line
 from harness.graph import build_graph
 from harness.guardrail import ask_permission
 from harness.mcp import load_mcp_tools
@@ -77,10 +78,14 @@ async def run() -> None:
 
         for m in result["messages"][logged:]:
             log.write(m.pretty_repr() + "\n")
+            if isinstance(m, AIMessage):
+                log.write(usage_line(m) + "\n")
             if isinstance(getattr(m, "artifact", None), list):  # subagent transcript
                 log.write("----- subagent transcript -----\n")
                 for s in m.artifact:
                     log.write(textwrap.indent(s.pretty_repr(), "    ") + "\n")
+                    if isinstance(s, AIMessage):
+                        log.write("    " + usage_line(s) + "\n")
                 log.write("----- end subagent -----\n")
         log.flush()
         logged = len(result["messages"])

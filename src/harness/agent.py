@@ -1,6 +1,25 @@
 from langchain.messages import AIMessage, SystemMessage, ToolMessage
 
 
+def usage_line(msg) -> str:
+    """One line of token and cache stats for a single model request."""
+    u = msg.usage_metadata
+    if not u:
+        return "[request: no usage reported]"
+    meta = msg.response_metadata
+    cache = u.get("input_token_details")
+    reasoning = u.get("output_token_details", {}).get("reasoning")
+    parts = [
+        f"model {meta.get('model_name', '?')}",
+        f"in {u['input_tokens']:,}",
+        f"cache read {cache.get('cache_read', 0):,} / write {cache.get('cache_creation', 0):,}" if cache else "cache n/a",
+        f"out {u['output_tokens']:,}" + (f" (reasoning {reasoning:,})" if reasoning else ""),
+    ]
+    if meta.get("prompt_eval_duration"):  # Ollama: drops sharply when its prompt cache is reused
+        parts.append(f"prompt eval {meta['prompt_eval_duration'] / 1e6:,.0f} ms")
+    return "[request: " + " · ".join(parts) + "]"
+
+
 async def run_agent(model, messages, tools, system_prompt, approve, max_turns, label=""):
     """The agent loop. Returns only the new messages it added."""
     model = model.bind_tools(tools)
@@ -18,6 +37,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
 
         response = await model.ainvoke([SystemMessage(system_prompt), *messages])
         messages.append(response)
+        print(f"{pad}{usage_line(response)}", flush=True)
 
         if response.tool_calls:
             if response.text:
