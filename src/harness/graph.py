@@ -12,11 +12,12 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_TURNS):
-    model = model.bind_tools(TOOLS)
-    tools = {t.name: t for t in TOOLS}
+def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_TURNS, extra_tools=()):
+    all_tools = [*TOOLS, *extra_tools]
+    model = model.bind_tools(all_tools)
+    tools = {t.name: t for t in all_tools}
 
-    def agent(state: MessagesState):
+    async def agent(state: MessagesState):
         messages = list(state["messages"])
         start = len(messages)
         turns = 0
@@ -27,7 +28,7 @@ def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_T
                 messages.append(AIMessage(f"Stopped: reached the {max_turns}-turn limit."))
                 break
 
-            response = model.invoke([SystemMessage(SYSTEM_PROMPT), *messages])
+            response = await model.ainvoke([SystemMessage(SYSTEM_PROMPT), *messages])
             messages.append(response)
 
             if response.tool_calls:
@@ -40,13 +41,14 @@ def build_graph(model: BaseChatModel, approve=lambda call: True, max_turns=MAX_T
                         result = "User denied permission for this action."
                     else:
                         try:
-                            result = tools[call["name"]].invoke(call["args"])
+                            result = await tools[call["name"]].ainvoke(call["args"])
                         except Exception as e:
                             result = f"Error: {e}"
-                    lines = str(result).splitlines() or [""]
+                    msg = ToolMessage(result, tool_call_id=call["id"])
+                    lines = msg.text.splitlines() or [""]
                     more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
                     print(f"  ⎿ {lines[0][:100]}{more}", flush=True)
-                    messages.append(ToolMessage(result, tool_call_id=call["id"]))
+                    messages.append(msg)
                 continue
 
             break

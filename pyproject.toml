@@ -9,7 +9,7 @@ description = "A basic Python project."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "langchain",
+    "langchain[mcp]",
     "langgraph",
     "langchain-ollama",
 ]
