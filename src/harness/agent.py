@@ -54,14 +54,14 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
         if status:
             status.step, status.last_progress = turns, time.monotonic()
 
-    async def waiting_on_user(fn, call):  # the watchdog must not treat waiting for you as being stuck
+    async def waiting_on_user(fn, call, what):  # the watchdog must not treat waiting for you as being stuck
         if status:
-            status.waiting = True
+            status.waiting, status.waiting_on = True, what
         try:
             return await asyncio.to_thread(fn, call)
         finally:
             if status:
-                status.waiting = False
+                status.waiting, status.waiting_on = False, None
                 status.last_progress = time.monotonic()
 
     async def final_report(tag, nudge_text, fallback):
@@ -128,7 +128,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
             if guard.should_escalate(call):
                 async with PROMPT_LOCK:
                     print(f"\n{pad}⚠ loop: {call['name']}({args}) repeated {ESCALATE_AT}× with the same result", flush=True)
-                    choice = await waiting_on_user(on_loop, call) if on_loop else "stop"
+                    choice = await waiting_on_user(on_loop, call, f"loop decision on {call['name']}") if on_loop else "stop"
                 guard.reset(call)
                 if choice == "stop":
                     messages.append(ToolMessage("Not run: stopped because of a loop.", tool_call_id=call["id"]))
@@ -157,7 +157,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                 async with PROMPT_LOCK:
                     print(f"\n{pad}● {call['name']}({args})", flush=True)
                     # in a thread, so other workers keep running while you answer
-                    allowed = await waiting_on_user(approve, call)
+                    allowed = await waiting_on_user(approve, call, f"Allow? {call['name']}({args})")
                 if not allowed:
                     msg = ToolMessage("User denied permission for this action.", tool_call_id=call["id"])
                     note = None
@@ -166,6 +166,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                     asking_you = REGISTRY.spec(call["name"]).waits and status
                     if asking_you:
                         status.waiting = True
+                        status.waiting_on = "ask_user question" if call["name"] == "ask_user" else "workers"
                     if status:  # the watchdog shows which tool is running, and for how long
                         status.tool, status.tool_started = call["name"], time.monotonic()
                     try:  # rate limits, timeout, safe retries; always returns a ToolMessage
@@ -174,7 +175,7 @@ async def run_agent(model, messages, tools, system_prompt, approve, max_turns, l
                         if status:
                             status.tool = None
                         if asking_you:
-                            status.waiting, status.last_progress = False, time.monotonic()
+                            status.waiting, status.waiting_on, status.last_progress = False, None, time.monotonic()
                     note = guard.record(call, msg.text)
             if note:
                 print(f"{pad}  ⚠ repeat: {call['name']}({args}) returned the same result again", flush=True)

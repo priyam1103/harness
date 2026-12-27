@@ -1,7 +1,8 @@
 from langchain.messages import HumanMessage
 from langchain.tools import tool
 
-from harness.supervisor import DEFAULT_TIME_LIMIT, run_supervised
+from harness import store
+from harness.supervisor import DEFAULT_TIME_LIMIT, clamp_time_limit, run_supervised
 from harness.guardrail import SUBAGENT_MAX_TURNS
 from harness.registry import REGISTRY
 
@@ -22,8 +23,11 @@ def make_task_tool(model, tools, approve):
         prompt: complete instructions; the subagent sees nothing else.
         time_limit_s: seconds the job should take (30-600), e.g. 60 for a quick lookup, 240 for research."""
         first = HumanMessage(prompt)
+        record = store.current().new_agent(parent="main", title=description, task=prompt,
+                                           time_limit=clamp_time_limit(time_limit_s))
         transcript = await run_supervised(
-            model, [first], tools, SUBAGENT_PROMPT, approve, SUBAGENT_MAX_TURNS, description, time_limit_s
+            model, [first], tools, SUBAGENT_PROMPT, approve, SUBAGENT_MAX_TURNS,
+            f"{record.id} {description}", time_limit_s, record=record,
         )
         return transcript[-1].text, transcript
 

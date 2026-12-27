@@ -19,6 +19,8 @@ One file per topic. Each records **what we decided and why**, the **alternatives
 | 13 | [Web search](13-web-search.md) | Why it ended up as Bing through local Chrome, and its limits |
 | 14 | [Observability](14-observability.md) | What's printed and logged per request, step and tool |
 | 15 | [Roadmap](15-roadmap.md) | Everything left to do, ranked, plus the full failure catalogue |
+| 16 | [Thread store](16-thread-store.md) | One file per chat, one per subagent; cancel-and-continue; read tools for the parent |
+| 17 | [Web app](17-web-app.md) | Streamlit chat with a live chat/agent tree, approvals in both windows, usage panel |
 
 ## Principles that run through every decision
 

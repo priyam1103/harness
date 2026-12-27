@@ -7,9 +7,10 @@ from langchain.tools import tool
 from pydantic import BaseModel, Field
 
 from harness.guardrail import MAX_REVIEW_ROUNDS, MAX_WORKERS, SUBAGENT_MAX_TURNS
+from harness import store
 from harness.registry import REGISTRY
 from harness.subagent import SUBAGENT_PROMPT
-from harness.supervisor import DEFAULT_TIME_LIMIT, clamp_time_limit, run_supervised
+from harness.supervisor import DEFAULT_TIME_LIMIT, answer_interrupted_calls, clamp_time_limit, run_supervised
 
 LEAD_PROMPT = (
     "You are the lead of Harness, running in a terminal. Be concise. "
@@ -33,8 +34,7 @@ class WorkerTask(BaseModel):
 
 
 def make_lead_tools(model, worker_tools, approve):
-    """delegate and revise, for one request: they share its workers and its round count."""
-    workers = {}  # worker id -> (title, full transcript so far)
+    """delegate and revise, for one request: they share its round count. Workers live in the thread store."""
     rounds = 0
 
     def use_round() -> str | None:
@@ -45,15 +45,15 @@ def make_lead_tools(model, worker_tools, approve):
         rounds += 1
         return None
 
-    async def run_worker(worker_id, title, messages, time_limit):
+    async def run_worker(record, messages, time_limit):
+        title = record.data().get("title", "")
         transcript = await run_supervised(
             model, messages, worker_tools, SUBAGENT_PROMPT, approve, SUBAGENT_MAX_TURNS,
-            f"{worker_id} {title}", time_limit,
+            f"{record.id} {title}", time_limit, record=record,
         )
-        workers[worker_id] = (title, transcript)
         new = transcript[len(messages) - 1:]  # the instruction that started this run, plus its work
-        marker = HumanMessage(f"--- worker {worker_id}: {title} ---")  # labels the session log
-        return f"### [{worker_id}] {title}\n{transcript[-1].text}", [marker, *new]
+        marker = HumanMessage(f"--- worker {record.id}: {title} ---")  # labels the session log
+        return f"### [{record.id}] {title}\n{transcript[-1].text}", [marker, *new]
 
     @tool(response_format="content_and_artifact")
     async def delegate(tasks: list[WorkerTask]):
@@ -62,12 +62,13 @@ def make_lead_tools(model, worker_tools, approve):
         if refusal := use_round():
             return refusal, []
         tasks = tasks[:MAX_WORKERS]
-        start = len(workers) + 1
+        thread = store.current()
+        records = [thread.new_agent(parent="lead", title=t.title, task=t.prompt,
+                                    time_limit=clamp_time_limit(t.time_limit_s), round=rounds) for t in tasks]
         print(f"\n● round {rounds}: {len(tasks)} worker(s)"
-              + "".join(f"\n  - w{start + i} {t.title} ({clamp_time_limit(t.time_limit_s)}s)" for i, t in enumerate(tasks)), flush=True)
+              + "".join(f"\n  - {r.id} {t.title} ({clamp_time_limit(t.time_limit_s)}s)" for r, t in zip(records, tasks)), flush=True)
         results = await asyncio.gather(*[
-            run_worker(f"w{start + i}", t.title, [HumanMessage(t.prompt)], t.time_limit_s)
-            for i, t in enumerate(tasks)
+            run_worker(r, [HumanMessage(t.prompt)], t.time_limit_s) for r, t in zip(records, tasks)
         ])
         return "\n\n".join(r[0] for r in results), [m for r in results for m in r[1]]
 
@@ -75,18 +76,19 @@ def make_lead_tools(model, worker_tools, approve):
     async def revise(worker_id: str, feedback: str, time_limit_s: int = DEFAULT_TIME_LIMIT):
         """Send one worker back with feedback. It continues its own work (keeping what it already found)
         and returns an updated report. worker_id is the label from its report, like w2."""
-        if worker_id not in workers:
-            return f"No worker {worker_id!r}. Workers so far: {', '.join(workers) or 'none'}.", []
+        record = store.current().agent(worker_id)
+        if record is None:
+            ids = ", ".join(r.id for r in store.current().agents()) or "none"
+            return f"No worker {worker_id!r}. Workers in this chat: {ids}.", []
         if refusal := use_round():
             return refusal, []
-        title, transcript = workers[worker_id]
-        print(f"\n● round {rounds}: revise {worker_id} {title}", flush=True)
-        report, log = await run_worker(worker_id, title, [*transcript, HumanMessage(feedback)], time_limit_s)
-        return report, log
+        print(f"\n● round {rounds}: revise {worker_id} {record.data().get('title', '')}", flush=True)
+        history = answer_interrupted_calls(record.load() or [])
+        return await run_worker(record, [*history, HumanMessage(feedback)], time_limit_s)
 
     return {"delegate": delegate, "revise": revise}
 
 
-# Built per request (they share that request's workers and rounds), so only their rules are registered here.
+# Built per request (they share that request's round count), so only their rules are registered here.
 for _name in ("delegate", "revise"):
     REGISTRY.register(_name, needs_approval=False, timeout=None, waits=True, roles=frozenset({"lead"}))

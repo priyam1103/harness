@@ -19,9 +19,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+ui = ["streamlit"]
 
 [project.scripts]
 harness = "harness.main:main"
+harness-ui = "harness.ui_launch:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

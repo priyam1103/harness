@@ -11,6 +11,7 @@ It is built as a learning project: every piece is small, readable and explained.
 ## Contents
 
 - [Quick start](#quick-start)
+- [The web app](#the-web-app)
 - [Configuration](#configuration)
 - [Architecture](#architecture)
   - [The big picture](#the-big-picture)
@@ -20,7 +21,7 @@ It is built as a learning project: every piece is small, readable and explained.
   - [The tool layer](#the-tool-layer)
   - [The supervisor](#the-supervisor)
   - [Models and providers](#models-and-providers)
-  - [Memory, logs and checkpoints](#memory-logs-and-checkpoints)
+  - [Memory, the thread store and logs](#memory-the-thread-store-and-logs)
 - [Project layout](#project-layout)
 - [What you see in the terminal](#what-you-see-in-the-terminal)
 - [Testing](#testing)
@@ -62,6 +63,29 @@ HARNESS_MODEL=openrouter:nvidia/nemotron-3.5-lightning:free HARNESS_MODE=orchest
 
 Type a request at `you>`. Type `/exit` (or press Ctrl+D) to quit. Ctrl+C while a request is running cancels just that request.
 
+---
+
+## The web app
+
+A Streamlit chat app on the same harness — chats in a tree with their agents, live:
+
+```bash
+pip install -e ".[ui]"
+harness-ui
+```
+
+Then open http://localhost:8501.
+
+- **Sidebar = a tree.** **New chat** asks for a model (every OpenRouter model with tool calling, newest first and searchable, plus your local Ollama models) and a mode (single agent / lead with workers). Every chat is listed with **its agents underneath**, each with a live status: running, done, needs you, interrupted, failed.
+- **Click a chat** to open the main thread: your messages, the agent's replies, and every tool call as an expandable block.
+- **Click an agent** to open its own window: the task its parent gave it, its tool calls and messages, its steps, tokens and cost — updated live.
+- **Approvals and questions are cards** with buttons, shown in the agent's window **and** in the chat's window; answer in either. An agent waiting for you gets a hand icon in the tree.
+- **Usage panel** (collapsible) per chat: context fill, tokens, cost, cache hit rate, tokens per request.
+- **Stop** cancels a running request and keeps its work (the same as Ctrl+C); "continue" picks up from there.
+- **Old chats reopen** from the thread store, even after a restart.
+
+How it works: requests run on a background asyncio loop (`engine.py`); the page refreshes itself every 1.5s by reading the thread store and the supervisor's live statuses; approvals and `ask_user` go through a pluggable prompt backend (`interaction.py`) — the terminal uses `input()`, the app shows cards. The terminal `harness` is unchanged.
+
 > `web_search` drives your installed Google Chrome through Playwright. If you don't have Chrome, install Playwright's browser with `playwright install chromium` and change `channel="chrome"` in `src/harness/tools.py`.
 
 ---
@@ -98,7 +122,7 @@ Optional files in the folder you run `harness` from:
 flowchart TB
     user([You, in the terminal]) --> main["main.py<br/>REPL · watchdog · logs · cost meter"]
     main --> grf["graph.py<br/>LangGraph graph + InMemorySaver<br/>(chat memory per thread)"]
-    grf --> sup["supervisor.py — run_supervised<br/>checkpoints · recovery · time limits"]
+    grf --> sup["supervisor.py — run_supervised<br/>saves to the thread store · recovery · time limits"]
     sup --> agentloop["agent.py — run_agent<br/>the while-True agent loop"]
 
     agentloop <--> model["models.py<br/>OpenRouter / Ollama<br/>+ local fallback"]
@@ -119,7 +143,7 @@ Reading it top to bottom:
 
 1. **`main.py`** reads your prompt, starts a **watchdog** for the request, runs the graph, then prints the answer, the context/token meter and the cost, and writes the session log.
 2. **`graph.py`** is a one-node LangGraph graph. Its **checkpointer** (`InMemorySaver`) is what gives the chat memory: each prompt is a new graph run, and the saved state brings back the earlier messages.
-3. **`supervisor.py`** wraps every agent (the main agent, the lead, and every worker/subagent): it checkpoints the agent's messages after every step, restarts it from the checkpoint if it fails, and enforces time limits.
+3. **`supervisor.py`** wraps every agent (the main agent, the lead, and every worker/subagent): it saves the agent's messages to the thread store after every step, restarts it from the savpoint if it fails, and enforces time limits.
 4. **`agent.py`** is the agent loop itself — call the model, run the tools it asks for, repeat until it answers without asking for tools.
 5. Around the loop: **models** (with fallback), **LoopGuard** (catches repetition), **guardrails** (your approval), and the **tool layer** (rate limits, timeouts, retries), which reads every tool's rules from the **registry**.
 6. Some tools start more agents (`task`, `delegate`, `revise`) — those agents go back through the supervisor, so they get the same protection.
@@ -222,8 +246,8 @@ Which agent gets which tools (from the registry's `roles`):
 
 | Role | Tools |
 |---|---|
-| `main` (single mode) | file tools, `web_search`, `load_skill`, MCP tools, `ask_user`, `task` |
-| `lead` (lead mode) | file tools, `web_search`, `load_skill`, MCP tools, `ask_user`, `delegate`, `revise` |
+| `main` (single mode) | file tools, `web_search`, `load_skill`, MCP tools, `ask_user`, `task` (+ `list_agents`, `read_agent`, `resume_agent` once the chat has subagents) |
+| `lead` (lead mode) | file tools, `web_search`, `load_skill`, MCP tools, `ask_user`, `delegate`, `revise` (+ `list_agents`, `read_agent`, `resume_agent` once the chat has subagents) |
 | `worker` (workers and subagents) | file tools, `web_search`, `load_skill`, MCP tools — no `ask_user`, no way to start more agents |
 
 ### The tool layer
@@ -246,6 +270,8 @@ ToolSpec(name, tool, source, read_only, needs_approval, timeout, waits, rate_gro
 | `ask_user` | ❌ | no | none (waits on you) | — | main, lead |
 | `task` | ❌ | no | none (waits on a subagent) | — | main |
 | `delegate`, `revise` | ❌ | no | none (waits on workers) | — | lead |
+| `list_agents`, `read_agent` | ✅ | no | 10s | — | main, lead (only once the chat has subagents) |
+| `resume_agent` | ❌ | no | none (waits on the subagent) | — | main, lead (only once the chat has subagents) |
 | MCP tools | from the server's `readOnlyHint` / `idempotentHint` | yes | 60s | the server's name | all |
 | anything unknown | ❌ | yes | 60s | — | — |
 
@@ -293,7 +319,7 @@ stateDiagram-v2
     Done --> [*]
 ```
 
-- **Checkpoints**: after every model reply and tool result, the agent's whole message list is written to `.harness/checkpoints/<session>/<agent>.json` (write-to-temp-then-rename, so a crash never leaves half a file).
+- **Saved every step**: after every model reply and tool result, the agent's whole message list is written to its record in the thread store — the chat's `thread.json` for the main agent/lead, its own file for each subagent (write-to-temp-then-rename, so a crash never leaves half a file). See [the thread store](#memory-the-thread-store-and-logs).
 - **Recovery**: a failed agent is restarted **with its saved messages**, so it continues rather than starting over. Tool calls interrupted mid-run get an explanation ("call it again" for read-only tools, "may or may not have happened, check first" for anything else).
 - **Time limits**: the lead (per subtask) or the main agent (per `task`) chooses a limit between 30 and 600s (default 120s). Past it, the agent is asked for a final report; 60s later, a stuck step is cancelled.
 - **Watchdog**: every 30s it prints what every agent is doing (`w1 …: step 3/8 · 40s/120s · running web_search 12s`) and cancels agents with no progress for 90s so they recover. Waiting for you, or for workers/subagents, never counts as stuck.
@@ -308,13 +334,41 @@ stateDiagram-v2
 - **`FallbackModel`** wraps an OpenRouter model with a local Ollama fallback: if OpenRouter can't start (no key, unknown model, offline), Harness runs on Ollama; if a single call fails (rate limit, outage), that call is answered by Ollama and the next one tries OpenRouter again.
 - The **context window** comes from OpenRouter's public model list for hosted models, and `HARNESS_NUM_CTX` for Ollama.
 
-### Memory, logs and checkpoints
+### Memory, the thread store and logs
+
+**One chat = one thread.** Starting `harness` creates a thread; every message you send is a request in it. The thread store is a small file-based database:
+
+```
+.harness/threads/
+    20261227-1015.json        the chat: the main agent's / lead's whole conversation, its status, request count
+    20261227-1015/
+        w1.json               a subagent: parent, request, round, title, task, status, steps, waiting_on, its messages
+        w2.json
+```
+
+```mermaid
+flowchart LR
+    main[main.py] -- "creates the thread,<br/>sets each request's status" --> thread[("thread.json")]
+    sup[Supervisor] -- "saves the lead's steps" --> thread
+    sup -- "saves each worker's steps" --> files[("w1.json · w2.json · …")]
+    lead{{"Lead / main agent"}} -. "list_agents · read_agent · resume_agent" .-> files
+```
+
+- **Every file has one writer** (the supervisor, on behalf of that agent), so parallel workers never collide. A thread's subagents are read from its folder; there's no separate index to go stale.
+- **Statuses:** `running`, `done`, `interrupted`, `failed`, `time limit`, `turn limit`, `loop stopped`. An agent cancelled mid-run is saved as `interrupted`, with what it was waiting on.
+- **Cancelled or failed requests keep their work.** LangGraph only saves a step when it finishes, so Harness copies the interrupted request's work from the thread file back into the chat, with a note: *"[Cancelled by the user after 1 step(s). The work done so far is above. Unfinished subagents: w1, w2, w3. Use list_agents / read_agent … resume_agent …]"*. "continue" then picks up instead of starting over.
+- **The main agent / lead can look into its subagents** — only once the chat has at least one:
+  - `list_agents()` — one or two lines per subagent: status, steps, tools used, files written, and its report's first line (or what an unfinished one was doing).
+  - `read_agent(id, detail)` — `summary` · `steps` (every tool call with a result preview) · `full` (the raw conversation, paged).
+  - `resume_agent(id, note)` — continue a subagent from where it stopped, keeping everything it did.
+  - Summaries are built from the records in code — no extra model call.
+- Workers have no read tools.
 
 | What | Where | Lifetime | Used for |
 |---|---|---|---|
-| Chat memory | RAM (`InMemorySaver`, thread `"terminal"`) | until you exit | continuing the conversation |
-| Session log | `logs/session-<timestamp>.log` | kept | reading what happened: every message, tool call, result, subagent transcript, and per-request token/cache/cost line |
-| Agent checkpoints | `.harness/checkpoints/<session>/<agent>.json` | kept | recovering a failed agent |
+| Chat memory | RAM (`InMemorySaver`, thread id = the thread's id) | until you exit | what's sent to the model each turn |
+| Thread store | `.harness/threads/` | kept | recovery, cancel-and-continue, inspecting subagents |
+| Session log | `logs/session-<timestamp>.log` | kept | reading what happened: every message, tool call, result, subagent transcript, and per-request token/cache/cost line (cancelled requests too) |
 
 `logs/`, `.harness/` and `.env` are git-ignored.
 
@@ -327,7 +381,12 @@ src/harness/
   main.py         REPL: prompt loop, watchdog per request, Ctrl+C, meters, session log
   graph.py        LangGraph graph; picks tools + prompt by mode (single / lead)
   agent.py        run_agent: the agent loop, per-request usage line
-  supervisor.py   run_supervised: checkpoints, recovery, time limits, watchdog
+  supervisor.py   run_supervised: saving every step, recovery, statuses, time limits, watchdog
+  store.py        the thread store: thread.json + one file per subagent, code-built summaries
+  threadtools.py  list_agents / read_agent / resume_agent
+  interaction.py  where questions go: terminal input() or UI prompt cards
+  engine.py       runs chats on a background loop for the web app
+  ui.py           the Streamlit app (harness-ui)
   lead.py         lead mode: delegate / revise tools, lead prompt
   subagent.py     task tool (single-mode subagents), worker prompt
   toolcall.py     call_tool: rate limiter, timeouts, retries, error types
@@ -339,7 +398,7 @@ src/harness/
   mcp.py          loads MCP servers from mcp.json
   skills.py       load_skill: on-demand SKILL.md instructions
 skills/           example skills (meeting-notes, python-script, report-writing, trip-planning)
-tests/            47 tests (fake models; no network needed except the MCP test's local server)
+tests/            61 tests (fake models; no network needed except the MCP test's local server)
 docs/             design decisions, optimisations and roadmap, one file per topic
 ```
 
@@ -381,7 +440,7 @@ ai> **AI agents** …
 pytest
 ```
 
-47 tests cover the loop, memory, tool calls, LoopGuard, malformed calls, the supervisor (recovery, time limits, watchdog), lead mode (parallel workers, revise, round cap), the tool layer (retries, timeouts, writes, rate limits, concurrency) and the registry. They use fake models, so they run in a few seconds without any API key.
+61 tests cover the loop, memory, tool calls, LoopGuard, malformed calls, the supervisor (recovery, time limits, watchdog), the thread store (linked records, statuses, cancel-and-keep, summaries, resume), lead mode (parallel workers, revise, round cap), the web app's plumbing (UI prompts, per-chat context, the engine), the tool layer (retries, timeouts, writes, rate limits, concurrency) and the registry. They use fake models, so they run in a few seconds without any API key.
 
 ---
 

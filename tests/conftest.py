@@ -2,9 +2,10 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def checkpoints_in_tmp(tmp_path, monkeypatch):
-    """Keep test checkpoints out of the project's .harness/ folder."""
-    monkeypatch.setattr("harness.supervisor.CHECKPOINT_ROOT", tmp_path / "checkpoints")
+def threads_in_tmp(tmp_path, monkeypatch):
+    """Each test gets its own empty thread store, outside the project's .harness/ folder."""
+    monkeypatch.setattr("harness.store.THREADS_ROOT", tmp_path / "threads")
+    monkeypatch.setattr("harness.store._current", None)
 
 
 @pytest.fixture(autouse=True)
@@ -14,3 +15,12 @@ def registry_snapshot():
     saved = dict(REGISTRY.specs)
     yield
     REGISTRY.specs = saved
+
+
+@pytest.fixture(autouse=True)
+def terminal_prompts():
+    """A test that starts an Engine switches prompts to the UI; switch them back afterwards."""
+    from harness import interaction
+    saved = interaction.BACKEND
+    yield
+    interaction.set_backend(saved)

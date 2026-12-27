@@ -4,7 +4,7 @@ Everything left to do, gathered from the topic docs, in a suggested order. Each 
 
 ## Next (small, high value)
 
-1. **Parallel tool execution within a reply** — read-only tools concurrently, writes in order ([06](06-tool-execution.md#future-work)).
+1. **Parallel tool execution within a reply** (also makes resuming several subagents parallel — [16](16-thread-store.md)) — read-only tools concurrently, writes in order ([06](06-tool-execution.md#future-work)).
 2. **Tools report their own failures** — CAPTCHA detection in `web_search`, binary files in `read_file`, MCP `isError`, empty results ([06](06-tool-execution.md)).
 3. **Tool output caps** with paging ([09](09-context-caching-and-cost.md)).
 4. **Today's date in prompts** ([07](07-subagents-and-lead-mode.md)).
@@ -25,7 +25,8 @@ Everything left to do, gathered from the topic docs, in a suggested order. Each 
 
 ## Later (production)
 
-- Durable checkpointer (`SqliteSaver`/Postgres) and `--resume` ([10](10-memory-and-persistence.md)).
+- `harness --resume <thread-id>` from the thread store, `/new`, and a durable chat checkpointer ([10](10-memory-and-persistence.md), [16](16-thread-store.md)).
+- Background delegation so the lead can watch workers live ([16](16-thread-store.md)).
 - Tracing and evals ([14](14-observability.md)).
 - Optional per-category result cache ([04](04-loop-detection.md)).
 
@@ -75,7 +76,9 @@ Where every known failure mode stands today. ✅ handled · ⚠️ partly · ❌
 | Stuck agent | ✅ watchdog |
 | Ctrl+C mid-request | ✅ cancels the request only |
 | Config typos | ❌ |
-| State lost on exit | ⚠️ by design (logs and checkpoints kept) |
+| Cancelled/failed request loses its work | ✅ kept in the chat from the thread store |
+| Interrupted subagents | ✅ marked `interrupted`; parent can inspect and resume them |
+| State lost on exit | ⚠️ chat memory is RAM; the thread store and logs are kept (no reopen yet) |
 
 ### Security
 | Failure | Status |

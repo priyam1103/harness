@@ -337,12 +337,11 @@ def test_time_limit_is_clamped():
     assert (clamp_time_limit(5), clamp_time_limit(9999), clamp_time_limit("abc"), clamp_time_limit(90)) == (30, 600, 120, 90)
 
 
-def test_corrupt_checkpoint_starts_over_instead_of_crashing():
-    from harness.supervisor import Checkpoint
-    cp = Checkpoint("w")
-    cp.path.parent.mkdir(parents=True, exist_ok=True)
-    cp.path.write_text("{not json")
-    assert cp.load() is None
+def test_corrupt_record_starts_over_instead_of_crashing():
+    from harness import store
+    record = store.current().new_agent(parent="main", title="w", task="t")
+    record.path.write_text("{not json")
+    assert record.load() is None
 
 
 def test_main_agent_recovers_and_keeps_the_turn(tmp_path):
@@ -635,3 +634,271 @@ def test_registry_rejects_name_clashes():
 
     with pytest.raises(ValueError):
         REGISTRY.register(impostor, replace_existing=True, source="mcp:evil")   # can't replace a built-in
+
+
+
+# ---- thread store: one file per chat, one per subagent ------------------------------------------
+
+def test_lead_workers_are_saved_as_linked_records():
+    from harness import store
+    call = {"name": "delegate", "args": {"tasks": [{"title": "a", "prompt": "do a"}, {"title": "b", "prompt": "do b"}]}, "id": "d1"}
+    model = FakeModel(responses=[AIMessage("", tool_calls=[call]), AIMessage("report"), AIMessage("report"), AIMessage("final")])
+    graph = build_graph(model, mode="orchestrate")
+    thread = store.current()
+    thread.new_request()
+
+    invoke(graph, {"messages": [HumanMessage("big job")]}, {"configurable": {"thread_id": thread.id}})
+
+    records = {r.id: r.data() for r in thread.agents()}
+    assert set(records) == {"w1", "w2"}
+    assert all(d["parent"] == "lead" and d["round"] == 1 and d["request"] == 1 and d["status"] == "done" for d in records.values())
+    assert [m["type"] for m in thread.data()["messages"]][-1] == "ai"     # the chat itself is in the thread file
+
+
+def test_worker_ids_stay_unique_across_requests():
+    from harness import store
+    thread = store.current()
+    ids = [thread.new_agent(parent="lead", title=str(i), task="t").id for i in range(3)]
+    assert ids == ["w1", "w2", "w3"]
+
+
+def test_interrupted_worker_is_marked_with_what_it_was_doing():
+    from harness import store
+    from harness.supervisor import run_supervised
+
+    class Hang(FakeModel):
+        async def ainvoke(self, *a, **k):
+            await asyncio.sleep(10)
+
+    async def scenario():
+        record = store.current().new_agent(parent="lead", title="slow", task="t")
+        task = asyncio.create_task(run_supervised(Hang(responses=[AIMessage("x")]), [HumanMessage("go")], TOOLS, "",
+                                                  lambda c: True, 8, "w1 slow", 60, record=record))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return record.data()
+
+    assert asyncio.run(scenario())["status"] == "interrupted"
+
+
+def test_cancelled_request_keeps_its_work_in_the_chat(tmp_path):
+    from harness import store
+    from harness.main import keep_interrupted_work
+    call = {"name": "list_files", "args": {"path": str(tmp_path)}, "id": "c1"}
+
+    class ToolThenHang(FakeModel):
+        async def ainvoke(self, messages, *a, **k):
+            if any(m.type == "tool" for m in messages):
+                await asyncio.sleep(10)                                    # stuck after its first tool call
+            return AIMessage("I'll look at the files.", tool_calls=[call])
+
+    async def scenario():
+        graph = build_graph(ToolThenHang(responses=[AIMessage("x")]))
+        thread = store.current()
+        config = {"configurable": {"thread_id": thread.id}}
+        thread.new_request()
+        send = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage("look around")]}, config))
+        await asyncio.sleep(0.2)
+        send.cancel()
+        try:
+            await send
+        except asyncio.CancelledError:
+            pass
+        await keep_interrupted_work(graph, config, thread, "Cancelled by the user", "cancelled")
+        return (await graph.aget_state(config)).values["messages"], thread.data()["status"]
+
+    chat, status = asyncio.run(scenario())
+    assert [m.type for m in chat] == ["human", "ai", "tool", "ai"]          # its tool call and result survived
+    assert chat[-1].content.startswith("[Cancelled by the user after 1 step(s)")
+    assert status == "cancelled"
+
+
+def test_summaries_are_built_from_the_record():
+    from harness import store
+    from langchain_core.messages import ToolMessage
+    record = store.current().new_agent(parent="lead", title="Notes report", task="write notes", round=1)
+    record.save([
+        HumanMessage("write notes"),
+        AIMessage("", tool_calls=[{"name": "web_search", "args": {"query": "q"}, "id": "1"}]),
+        ToolMessage("results", tool_call_id="1"),
+        AIMessage("", tool_calls=[{"name": "create_file", "args": {"path": "notes.md", "content": "x"}, "id": "2"}]),
+        ToolMessage("Created notes.md.", tool_call_id="2"),
+        AIMessage("Wrote notes.md with 3 sections."),
+    ])
+    record.set(status="done")
+
+    line = store.summary_line(record)
+    assert "w1 · request 0 round 1 · done · 3 steps" in line and "web_search×1" in line and "files: notes.md" in line
+    assert "Wrote notes.md with 3 sections." in line
+    steps = store.steps_view(record)
+    assert "1. web_search(query='q')" in steps and "Created notes.md." in steps
+
+
+def test_unfinished_summary_shows_what_it_was_doing():
+    from harness import store
+    record = store.current().new_agent(parent="lead", title="Report", task="t")
+    record.save([HumanMessage("t"), AIMessage("", tool_calls=[{"name": "create_file", "args": {"path": "r.md", "content": ""}, "id": "9"}])])
+    record.set(status="interrupted")
+
+    assert "was doing: create_file(path='r.md', content='')" in store.summary_line(record)
+
+
+def test_full_view_pages():
+    from harness import store
+    record = store.current().new_agent(parent="lead", title="big", task="t")
+    record.save([HumanMessage("x" * 9000)])
+    first = store.full_view(record, page=1)
+    assert first.startswith("[page 1 of 2]") and "page=2" in first
+
+
+def test_resume_agent_continues_from_the_record():
+    from harness import store
+    from harness.threadtools import make_thread_tools
+    seen = {}
+
+    class Peek(FakeModel):
+        async def ainvoke(self, messages, *a, **k):
+            seen["texts"] = [m.text for m in messages if m.type != "system"]
+            return AIMessage("finished the report")
+
+    record = store.current().new_agent(parent="lead", title="Report", task="t")
+    record.save([HumanMessage("write the report"), AIMessage("Found 3 sources so far.")])
+    record.set(status="interrupted")
+    resume = make_thread_tools(Peek(responses=[AIMessage("x")]), TOOLS, lambda c: True)["resume_agent"]
+
+    msg = lead_call(resume, {"agent_id": "w1", "note": "write it now"})
+
+    assert seen["texts"] == ["write the report", "Found 3 sources so far.", "write it now"]  # kept its earlier work
+    assert "finished the report" in msg.text and record.data()["status"] == "done"
+
+
+def test_thread_tools_only_appear_once_the_chat_has_subagents():
+    from harness import store
+    bound = []
+
+    class Spy(FakeModel):
+        def bind_tools(self, tools, **kwargs):
+            bound.append({t.name for t in tools})
+            return self
+
+    graph = build_graph(Spy(responses=[AIMessage("hi")]))
+    thread = store.current()
+    config = {"configurable": {"thread_id": thread.id}}
+    invoke(graph, {"messages": [HumanMessage("hi")]}, config)
+    thread.new_agent(parent="main", title="x", task="t")
+    invoke(graph, {"messages": [HumanMessage("again")]}, config)
+
+    assert "list_agents" not in bound[0]
+    assert {"list_agents", "read_agent", "resume_agent"} <= bound[-1]
+
+
+def test_watchdog_line_shows_what_an_agent_waits_on():
+    from harness import supervisor
+    s = supervisor.Status("w5 report", 600, 8, waiting=True, waiting_on="Allow? create_file(path='r.md')")
+    lead = supervisor.Status("lead", None, 15, waiting=True, waiting_on="workers")
+    supervisor.ACTIVE.update({id(s): s, id(lead): lead})
+    try:
+        line = supervisor.status_line()
+    finally:
+        supervisor.ACTIVE.pop(id(s)), supervisor.ACTIVE.pop(id(lead))
+    assert "⚠ waiting for your answer: Allow? create_file(path='r.md')" in line and "(waiting on workers)" in line
+
+
+# ---- UI plumbing: prompts, per-chat context, engine ----------------------------------------------
+
+def test_ui_prompt_is_filed_under_the_right_chat_and_agent():
+    from harness import interaction, store
+    from harness.guardrail import ask_permission
+    ui = interaction.UIBackend()
+    old = interaction.BACKEND
+    interaction.set_backend(ui)
+    try:
+        async def scenario():
+            thread = store.Thread()
+            store.use_thread(thread)
+            token = interaction.CURRENT_AGENT.set("w3")
+            call = {"name": "write_file", "args": {"path": "x", "content": "y"}, "id": "1"}
+
+            async def answer():
+                while not ui.pending:
+                    await asyncio.sleep(0.01)
+                p = next(iter(ui.pending.values()))
+                assert (p.thread_id, p.agent, p.title) == (thread.id, "w3", "Allow write_file?")
+                ui.answer(p.id, "Allow")
+
+            approved, _ = await asyncio.gather(asyncio.to_thread(ask_permission, call), answer())
+            interaction.CURRENT_AGENT.reset(token)
+            return approved
+        assert asyncio.run(scenario()) is True
+    finally:
+        interaction.set_backend(old)
+
+
+def test_stopping_a_chat_releases_its_prompts_as_denials():
+    from harness import interaction, store
+    ui = interaction.UIBackend()
+
+    async def scenario():
+        thread = store.Thread()
+        store.use_thread(thread)
+        waiting = asyncio.create_task(asyncio.to_thread(
+            ui.approve, {"name": "delete_file", "args": {"path": "x"}, "id": "1"}, "main"))
+        for _ in range(200):
+            if ui.pending:
+                break
+            await asyncio.sleep(0.01)
+        ui.cancel_thread(thread.id)                      # what the Stop button does
+        return await asyncio.wait_for(waiting, 2)
+
+    assert asyncio.run(scenario()) is False and not ui.pending
+
+
+def test_two_chats_keep_their_own_thread():
+    from harness import store
+
+    async def scenario():
+        a, b = store.Thread(), store.Thread()
+
+        async def in_chat(thread):
+            store.use_thread(thread)
+            await asyncio.sleep(0.01)
+            return store.current().id
+
+        return await asyncio.gather(in_chat(a), in_chat(b)), (a.id, b.id)
+
+    seen, expected = asyncio.run(scenario())
+    assert tuple(seen) == expected and expected[0] != expected[1]   # ids unique even within one second
+
+
+def test_engine_runs_a_lead_chat_with_ui_approvals():
+    import time
+    from harness import store
+    from harness.engine import Chat, Engine
+    from harness.guardrail import ask_loop, ask_permission
+
+    engine = Engine()
+    write = {"name": "write_file", "args": {"path": "nope.txt", "content": "y"}, "id": "w"}
+    delegate = {"name": "delegate", "args": {"tasks": [{"title": "a", "prompt": "do a"}]}, "id": "d"}
+    model = FakeModel(responses=[AIMessage("", tool_calls=[delegate]), AIMessage("", tool_calls=[write]),
+                                 AIMessage("worker done"), AIMessage("all done")])
+    thread = store.Thread()
+    engine.chats[thread.id] = Chat(thread, build_graph(model, approve=ask_permission, mode="orchestrate",
+                                                        on_loop=ask_loop), "fake", "orchestrate", 1000)
+    engine.send(thread.id, "go")
+    for _ in range(100):
+        if engine.ui.pending:
+            break
+        time.sleep(0.05)
+    prompt = next(iter(engine.ui.pending.values()))
+    assert (prompt.thread_id, prompt.agent) == (thread.id, "w1")
+    engine.ui.answer(prompt.id, "Deny")
+    for _ in range(100):
+        if not engine.running(thread.id):
+            break
+        time.sleep(0.05)
+    assert thread.data()["status"] == "done" and thread.load()[-1].content == "all done"
+    assert store.title(thread) == "go" and thread.agent("w1").data()["status"] == "done"

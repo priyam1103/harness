@@ -1,0 +1,19 @@
+[theme]
+base = "light"
+primaryColor = "#6E56CF"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F7F7F9"
+textColor = "#1F1F24"
+borderColor = "#E6E6EC"
+showWidgetBorder = true
+baseRadius = "medium"
+
+[theme.sidebar]
+backgroundColor = "#FAFAFB"
+
+[browser]
+gatherUsageStats = false
+
+[server]
+# Reloading modules while chats run would split the engine's state; restart to pick up code changes.
+fileWatcherType = "none"

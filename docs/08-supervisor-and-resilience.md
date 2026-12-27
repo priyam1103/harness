@@ -8,8 +8,8 @@ Agents can fail (provider down on both primary and fallback, a hung call, a cras
 
 ## Decisions
 
-### Checkpoint every step
-After every model reply and every tool result, the agent's full message list is saved to `.harness/checkpoints/<session>/<agent>.json` (LangChain `messages_to_dict`; written to a temp file then renamed, so a crash never leaves half a file). Git-ignored.
+### Save every step (to the thread store)
+After every model reply and every tool result, the agent's full message list is saved to its record in the thread store — the chat's `thread.json` for the main agent/lead, its own file for each subagent (written to a temp file then renamed). Originally separate files in `.harness/checkpoints/`; replaced by the store — see [16](16-thread-store.md).
 
 ### Recover from the checkpoint, not from scratch
 On failure (exception, hard time limit, watchdog stall), `run_supervised` restarts the agent **with its saved messages** — up to `MAX_RECOVERIES` (2). The model sees its earlier calls and results and continues.
@@ -26,7 +26,7 @@ On failure (exception, hard time limit, watchdog stall), `run_supervised` restar
 - **Hard limit:** soft + 60s → a step stuck mid-call is cancelled (counts as a failure → recovery).
 
 ### A watchdog in code, not the model
-Every 30s: print each agent's step, time used vs. limit, the running tool, "waiting" or "no progress for Ns"; cancel agents with **no progress for 90s that aren't waiting** so they recover.
+Every 30s: print each agent's step, time used vs. limit, the running tool, what it's waiting on (`⚠ waiting for your answer: Allow? create_file(...)` or `waiting on workers`) or "no progress for Ns"; cancel agents with **no progress for 90s that aren't waiting** so they recover.
 - **Rejected — the model checking in every 30s:** costs a request per check (6 extra requests for a 3-minute run on a 50/day free tier) and almost always concludes "fine". The model is reserved for events.
 - **Waiting isn't stuck:** prompts, `ask_user`, and tools that wait on other agents (`task`, `delegate`, `revise`) are marked waiting.
 
@@ -37,7 +37,7 @@ Every 30s: print each agent's step, time used vs. limit, the running tool, "wait
 | the main agent / lead | supervised too: recovered, or `[agent failed]` with partial work kept in memory |
 | a corrupt checkpoint | "unreadable, starting over" from the original prompt |
 | a send fails entirely | `error> …`, the session continues |
-| Ctrl+C during a request | cancels just that request (`cancelled>`); at `you>` it exits |
+| Ctrl+C during a request | cancels just that request (`cancelled>`) and **keeps its work in the chat** ([16](16-thread-store.md)); at `you>` it exits |
 | an MCP server fails at startup | skipped with a warning; the others load |
 
 ## Optimisations done
@@ -49,10 +49,9 @@ Every 30s: print each agent's step, time used vs. limit, the running tool, "wait
 ## Known limitations
 
 - Recovery retries **immediately**, with no delay — a short outage can use up both recoveries.
-- A cancelled request isn't kept in memory (the next prompt continues from the turn before).
 - Supervisor events (recoveries, watchdog lines) appear in the terminal but not in the session log.
 - The hard-limit and stall paths were verified by tests, not by a real outage.
-- Checkpoints accumulate in `.harness/` (no cleanup).
+- Records accumulate in `.harness/threads/` (no cleanup).
 
 ## Future work
 

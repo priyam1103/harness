@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, quote_plus, urlparse
 from langchain.tools import tool
 from playwright.async_api import async_playwright
 
-from harness.guardrail import flush_input
+from harness import interaction
 from harness.registry import REGISTRY
 
 
@@ -87,14 +87,7 @@ def ask_user(question: str, options: list[str] | dict[str, str] | None = None) -
     Give 2-4 short options; the user may also type their own answer.
     Don't ask about things you can reasonably assume."""
     options = list(options.values()) if isinstance(options, dict) else options or []
-    print(f"\n? {question}")
-    for i, option in enumerate(options, 1):
-        print(f"  {i}. {option}")
-    flush_input()
-    try:
-        answer = input("  > ").strip()
-    except EOFError:
-        return "The user did not answer."
+    answer = (interaction.BACKEND.ask(question, options, interaction.CURRENT_AGENT.get()) or "").strip()
     if answer.isdigit() and 1 <= int(answer) <= len(options):
         return options[int(answer) - 1]
     return answer or "The user did not answer."
